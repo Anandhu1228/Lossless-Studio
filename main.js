@@ -86,6 +86,7 @@ function createWindow() {
     minHeight: 680,
     backgroundColor: '#141318',
     title: 'Lossless Studio',
+    icon: path.join(__dirname, 'build', 'icon.png'),
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -236,6 +237,41 @@ ipcMain.handle('export:start', async (e, { project, outPath, assets }) => {
 });
 
 ipcMain.handle('export:cancel', () => { if (currentJob) currentJob.cancel(); });
+
+ipcMain.handle('audio:saveDialog', async (_e, { name, ext }) => {
+  const folder = app.getPath('music') || app.getPath('videos');
+  const r = await dialog.showSaveDialog(win, {
+    title: 'Save extracted audio',
+    defaultPath: path.join(folder, `${sanitizeName(name)}${ext}`),
+    filters: ext === '.mkv'
+      ? [{ name: 'Matroska', extensions: ['mkv'] }]
+      : [{ name: 'MPEG-4 audio', extensions: ['m4a'] }],
+  });
+  return r.canceled ? null : r.filePath;
+});
+
+ipcMain.handle('audio:extract', async (e, { project, clipId, outPath, assets }) => {
+  if (currentJob) throw new Error('An export is already running.');
+  const job = createJob();
+  currentJob = job;
+  const send = (p) => { if (!e.sender.isDestroyed()) e.sender.send('audio:progress', p); };
+  try {
+    if (clipId) {
+      const clip = (project.clips || []).find((c) => c.id === clipId);
+      if (!clip || clip.kind === 'image') throw new Error('Choose a video clip that has audio.');
+      send({ fraction: 0.2, detail: 'Copying audio…' });
+      const res = await exporter.extractClipAudio(clip.path, clip.in, clip.out, outPath, { job });
+      send({ fraction: 1, detail: 'Audio extracted.' });
+      return res;
+    }
+    return await exporter.extractTimelineAudio(project, outPath, { job, assets: assets || {}, onProgress: send });
+  } catch (err) {
+    if (err.cancelled) return { cancelled: true };
+    throw err;
+  } finally {
+    currentJob = null;
+  }
+});
 
 ipcMain.handle('export:deepVerify', async (e, outPath) => {
   const plan = exportsDone.get(cache.keyOf(outPath));

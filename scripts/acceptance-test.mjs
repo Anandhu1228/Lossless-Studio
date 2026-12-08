@@ -256,6 +256,69 @@ async function runOverlayExport(name, clips, overlays, assets) {
   check('Overlay + speed: overlay on exactly frames 300–359', d[0] < 3 && d[1] > 20 && d[2] > 20 && d[3] < 3, d.map((x) => x.toFixed(1)).join(' / '));
 }
 
+// ---- Crop & remove, crop & fit, audio extract --------------------------------------------------
+{
+  const out = path.join(outDir, 'test crop remove.mp4');
+  const res = await exporter.exportProject({
+    name: 'crop all', reference, clips: [clip(A, 0, 2)], crop: { top: 80, bottom: 48, left: 0, right: 0 },
+  }, out, {});
+  const reso = res.verification.checks.find((c) => c.label === 'Resolution');
+  check('Crop all: resolution is the cropped size', reso.ok, `${reso.source} | ${reso.output}`);
+  check('Crop all: video is still stream-copied', res.plan.lossless && res.plan.outputCrop.height === 952);
+  check('Crop all: no ffmpeg warnings', !res.verification.ffmpegWarnings.length, res.verification.ffmpegWarnings.join(' | '));
+  const kept = meanDiff(block(out, 30, 400, 20, 16, 16), block(A, 30, 400, 100, 16, 16));
+  check('Crop all: kept pixels match the source', kept < 1, kept.toFixed(2));
+  const gone = meanDiff(block(out, 30, 400, 0, 16, 16), block(A, 30, 400, 0, 16, 16));
+  check('Crop all: the removed edge is gone', gone > 5, gone.toFixed(2));
+  const st = streamInfo(out);
+  check('Crop all: frame count unchanged', Number(st.find((s) => s.codec_type === 'video').nb_read_packets) === 120);
+}
+
+{
+  const remove = { mode: 'remove', top: 80, bottom: 0, left: 0, right: 0 };
+  const mixed = await exporter.buildPlan({ reference, clips: [clip(A, 0, 2, { crop: remove }), clip(B, 0, 2)] });
+  check('Single crop & remove blocks a mixed-size export', mixed.errors.length > 0, mixed.errors[0] || '');
+  const out = path.join(outDir, 'test crop remove both.mp4');
+  const res = await exporter.exportProject({
+    name: 'both', reference, clips: [clip(A, 0, 2, { crop: remove }), clip(B, 0, 2, { crop: { ...remove } })],
+  }, out, {});
+  check('Same crop & remove on every clip stays lossless', res.plan.lossless && res.plan.outputCrop.height === 1000 && !res.plan.errors.length);
+}
+
+{
+  const out = path.join(outDir, 'test crop fit.mp4');
+  const res = await exporter.exportProject({
+    name: 'fit', reference,
+    clips: [clip(A, 0, 2, { crop: { mode: 'fit', top: 80, bottom: 0, left: 0, right: 0, color: '#00aa00' } })],
+  }, out, {});
+  const reso = res.verification.checks.find((c) => c.label === 'Resolution');
+  check('Crop & fit: frame size stays 1920×1080', reso.ok && /1920×1080/.test(reso.output), reso.output);
+  check('Crop & fit: only this clip is re-encoded', !res.plan.lossless && res.plan.parts.every((p) => p.kind === 'crop'));
+  const content = meanDiff(block(out, 10, 400, 40, 16, 16), block(A, 10, 400, 80, 16, 16));
+  check('Crop & fit: the picture is not scaled', content < 20, content.toFixed(2));
+  const border = block(out, 10, 8, 4, 4, 4);
+  const g = border[1];
+  check('Crop & fit: the border is the chosen colour', g > 80 && border[0] < 80 && border[2] < 80, [...border.subarray(0, 3)].join(','));
+}
+
+{
+  const plan = await exporter.buildPlan({
+    reference, clips: [clip(A, 0, 2, { crop: { mode: 'fill', top: 80, bottom: 0, left: 0, right: 0 } })],
+  });
+  check('Crop & fill: re-encodes only this clip and keeps the frame size',
+    !plan.lossless && !plan.outputCrop && plan.parts.length === 1 && plan.parts[0].kind === 'crop' && plan.parts[0].videoMode === 'encode');
+}
+
+{
+  const audioOut = path.join(outDir, 'clip-audio.m4a');
+  await exporter.extractClipAudio(A, 1, 3, audioOut, {});
+  const st = streamInfo(audioOut);
+  const a = st.find((s) => s.codec_type === 'audio');
+  check('Extract clip audio: audio only, stream-copied', !!a && !st.some((s) => s.codec_type === 'video') && Math.abs(Number(a.duration) - 2) < 0.08,
+    a ? `${a.duration}s` : 'no audio');
+  check('Extract clip audio: source file untouched', sha(A) === before[A]);
+}
+
 // ---- Test 5: originals untouched ---------------------------------------------------------------
 {
   const changed = Object.entries(before).filter(([f, h]) => sha(f) !== h).map(([f]) => path.basename(f));

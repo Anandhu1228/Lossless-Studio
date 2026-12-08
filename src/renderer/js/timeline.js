@@ -199,6 +199,9 @@ export class Timeline {
         else if (st.video === 'encode') vb.push(h('span', { class: 'badge warn' }, 'RE-ENCODE'));
         else if (st.video === 'partial') vb.push(h('span', { class: 'badge warn' }, `SMART CUT ~${st.partialFrames}f`));
         if ((c.speed || 1) !== 1) vb.push(h('span', { class: 'badge plain' }, `${c.speed}×`));
+        if (c.crop && c.crop.mode === 'fit') vb.push(h('span', { class: 'badge warn' }, 'CROP & FIT'));
+        else if (c.crop && c.crop.mode === 'fill') vb.push(h('span', { class: 'badge warn' }, 'CROP & FILL'));
+        else if (c.crop && (c.crop.top || c.crop.bottom || c.crop.left || c.crop.right)) vb.push(h('span', { class: 'badge ok' }, 'CROP'));
         pair.v.querySelector('.label').replaceChildren(h('span', { class: 'nm' }, name), ...vb);
         const ab = [];
         if (st.image) ab.push(h('span', { class: 'badge info' }, 'SILENCE'));

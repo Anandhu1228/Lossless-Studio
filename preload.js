@@ -27,6 +27,10 @@ contextBridge.exposeInMainWorld('api', {
   onVerifyProgress: listen('verify:progress'),
   showItem: (p) => ipcRenderer.invoke('shell:showItem', p),
 
+  saveAudioDialog: (name, ext) => ipcRenderer.invoke('audio:saveDialog', { name, ext }),
+  extractAudio: (args) => ipcRenderer.invoke('audio:extract', args),
+  onAudioProgress: listen('audio:progress'),
+
   autosave: (json) => ipcRenderer.invoke('project:autosave', json),
   loadAutosave: () => ipcRenderer.invoke('project:loadAutosave'),
   saveProjectDialog: (name) => ipcRenderer.invoke('project:saveDialog', name),

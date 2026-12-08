@@ -11,6 +11,8 @@ const media = require('./media');
 
 let compatPromise;
 const compat = () => (compatPromise ||= import(pathToFileURL(path.join(__dirname, '..', 'shared', 'compat.mjs')).href));
+let cropPromise;
+const cropMod = () => (cropPromise ||= import(pathToFileURL(path.join(__dirname, '..', 'shared', 'crop.mjs')).href));
 
 // Concat in/outpoints are nudged by 2 µs: larger than ffprobe's 6-decimal rounding, smaller than
 // one tick of any real time base, so seeks land on the intended keyframe without shifting timestamps.
@@ -66,6 +68,7 @@ const pct = (v) => `${Math.round(v * 100)}%`;
  */
 async function buildPlan(project) {
   const C = await compat();
+  const { normalizeCrop, sameCrop } = await cropMod();
   const ref = project.reference;
   const errors = [];
   const warnings = [];
@@ -120,7 +123,13 @@ async function buildPlan(project) {
     const muted = !!clip.muted;
     const audioMod = muted || Math.abs(volume - 1) > 1e-6;
     const label = `Clip ${ci + 1} · ${pr.name}`;
-    const base = { clipIndex: ci, clipIds: [clip.id], label, path: clip.path, srcName: pr.name, fd, speed, volume, muted };
+    const visual = normalizeCrop(clip.crop, pr.video.width, pr.video.height);
+    if (visual && visual.error) { errors.push(`${label}: ${visual.error}`); continue; }
+    const fitCrop = visual && visual.mode !== 'remove' ? visual : null;
+    const base = {
+      clipIndex: ci, clipIds: [clip.id], label, path: clip.path, srcName: pr.name, fd, speed, volume, muted,
+      crop: fitCrop,
+    };
     const inT = clip.in;
     const endT = kf.videoEnd;
     const outAtEnd = clip.out >= endT - fd * 0.5;
@@ -138,7 +147,7 @@ async function buildPlan(project) {
       parts.push({
         ...base, type: 'piece', kind: 'compat', in: inT, out: outT, frames, duration: frames / ref.fps,
         videoMode: 'encode', audioMode: 'encode',
-        reason: `Re-encoded to match the project format (${mism.join(', ')})${speed !== 1 ? `, speed ${speed}×` : ''}. Not lossless.`,
+        reason: `Re-encoded to match the project format (${mism.join(', ')})${speed !== 1 ? `, speed ${speed}×` : ''}${fitCrop ? `, ${fitCrop.mode === 'fill' ? 'crop & fill' : 'crop & fit'}` : ''}. Not lossless.`,
       });
       continue;
     }
@@ -148,12 +157,29 @@ async function buildPlan(project) {
       parts.push({
         ...base, type: 'piece', kind: 'speed', in: inT, out: outT, frames, duration: frames / ref.fps,
         videoMode: 'encode', audioMode: 'encode',
-        reason: `Speed ${speed}×: this clip is re-encoded (${C.VIDEO_ENCODERS[ref.vcodec] || '?'} CRF 14, preset slow). Not lossless.`,
+        reason: `Speed ${speed}×: this clip is re-encoded (${C.VIDEO_ENCODERS[ref.vcodec] || '?'} CRF 14, preset slow)${fitCrop ? `, with ${fitCrop.mode === 'fill' ? 'crop & fill' : 'crop & fit'}` : ''}. Not lossless.`,
       });
       continue;
     }
 
     const kfs = kf.keyframes;
+    if (fitCrop) {
+      const frames = Math.max(1, Math.round((outT - inT) * pr.video.fps));
+      const inK = kfAt(kfs, inT, fd * 0.5);
+      const outK = outAtEnd ? null : kfAt(kfs, outT, fd * 0.5);
+      const audioCopy = !audioMod && inK && (outK || outAtEnd);
+      const how = fitCrop.mode === 'fill'
+        ? 'Crop & fill: the cropped area is scaled to fill the frame. This clip is re-encoded.'
+        : `Crop & fit: the cropped area stays at its original size and the border is filled with ${fitCrop.color}. This clip is re-encoded.`;
+      parts.push({
+        ...base, type: 'piece', kind: 'crop', in: inT, out: outT, frames, duration: frames / pr.video.fps,
+        inKf: audioCopy ? inK : null, outKf: audioCopy ? (outK || null) : null,
+        videoMode: 'encode', audioMode: audioCopy ? 'copy' : 'encode',
+        reason: audioCopy ? `${how} Audio is stream-copied.` : `${how} Audio is re-encoded because the cut is not on a keyframe, or mute/volume is set.`,
+      });
+      continue;
+    }
+
     const inK = kfAt(kfs, inT, fd * 0.5);
     const outK = outAtEnd ? null : kfAt(kfs, outT, fd * 0.5);
     const segs = [];
@@ -231,11 +257,53 @@ async function buildPlan(project) {
 
   if (!refProbe && !errors.length) errors.push('The clip that defines the project format is no longer available.');
 
+  // Crop & remove is a header flag on the finished file, so every clip must come out the same size.
+  // A per-clip crop of any kind turns the project-wide crop off.
+  let outputCrop = null;
+  if (ref && !errors.length) {
+    const videos = clips.filter((c) => c.kind !== 'image');
+    // Remove is applied to the finished (project-sized) picture. Fit and fill are applied to the
+    // source frame, so they are only checked for "is a crop set", not against the project size.
+    const visuals = videos.map((c) => {
+      if (!c.crop) return null;
+      const mode = c.crop.mode === 'fit' || c.crop.mode === 'fill' ? c.crop.mode : 'remove';
+      const W = mode === 'remove' ? ref.width : 100000;
+      const H = mode === 'remove' ? ref.height : 100000;
+      return normalizeCrop({ ...c.crop, mode }, W, H);
+    });
+    const bad = visuals.find((v) => v && v.error);
+    if (bad) errors.push(bad.error);
+    else if (visuals.some((v) => v && !v.error)) {
+      const removes = visuals.filter((v) => v && !v.error && v.mode === 'remove');
+      const other = visuals.some((v) => v && !v.error && v.mode !== 'remove');
+      const bare = visuals.some((v) => !v);
+      const uniform = removes.length > 0 && removes.every((v) => sameCrop(v, removes[0]));
+      if (removes.length && (other || bare || !uniform)) {
+        errors.push('Crop & remove on a single clip changes its picture size, so it cannot be joined losslessly with clips that are cropped differently (or not cropped). Set the same Crop & remove on every video clip, or use Crop & fit / Crop & fill on this clip — those re-encode it and keep the project size. Crop all is turned off while any clip has its own crop.');
+      } else if (uniform) {
+        outputCrop = removes[0];
+        warnings.push(`Crop & remove: the video is cut to ${outputCrop.width}×${outputCrop.height}. Frames are not re-encoded.`);
+      }
+    } else {
+      const global = normalizeCrop({ ...(project.crop || {}), mode: 'remove' }, ref.width, ref.height);
+      if (global && global.error) errors.push(`Crop all: ${global.error}`);
+      else if (global) {
+        outputCrop = global;
+        warnings.push(`Crop all: the video is cut to ${outputCrop.width}×${outputCrop.height} as it is saved. Frames are not re-encoded.`);
+      }
+    }
+    if (outputCrop && ref.vcodec !== 'h264' && ref.vcodec !== 'hevc') {
+      errors.push('Crop & remove only works for H.264 or HEVC video.');
+      outputCrop = null;
+    }
+  }
+
   return {
     parts: merged,
     errors,
     warnings,
     duration: t,
+    outputCrop,
     lossless: merged.every((p) => p.videoMode === 'copy'),
     audioReencoded: merged.some((p) => p.videoMode === 'copy' && p.audioMode === 'encode'),
     refProbe,
@@ -344,7 +412,19 @@ function serializePlan(plan) {
       videoMode: p.videoMode, audioMode: p.audioMode, reason: p.reason,
       overlays: (p.overlays || []).map((o) => ({ id: o.id, label: o.label })),
     })),
+    outputCrop: plan.outputCrop || null,
   };
+}
+
+/** Crop & fit keeps the cropped pixels at 1:1 and pads; crop & fill scales them to cover the frame. */
+function cropFilters(crop, W, H) {
+  if (!crop || crop.mode === 'remove') return [];
+  const cut = `crop=${crop.width}:${crop.height}:${crop.left}:${crop.top}`;
+  if (crop.mode === 'fill') {
+    return [cut, `scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos`, `crop=${W}:${H}`];
+  }
+  const col = (crop.color || '#000000').replace('#', '0x');
+  return [cut, `pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=${col}`];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -510,12 +590,18 @@ async function renderPiece(part, ctx) {
     } else {
       const sfd = 1 / src.video.fps;
       vf.push(part.speed !== 1 ? `setpts=(PTS-STARTPTS)/${part.speed}` : 'setpts=PTS-STARTPTS');
-      if (part.kind === 'compat') {
+      if (part.crop && part.crop.mode === 'fill') {
+        vf.push(...cropFilters(part.crop, W, H));
+      } else if (part.kind === 'compat') {
+        if (part.crop) vf.push(`crop=${part.crop.width}:${part.crop.height}:${part.crop.left}:${part.crop.top}`);
+        const col = part.crop ? (part.crop.color || '#000000').replace('#', '0x') : 'black';
         vf.push(
           `scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=lanczos`,
-          `pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2`,
+          `pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=${col}`,
           'setsar=1',
         );
+      } else if (part.crop) {
+        vf.push(...cropFilters(part.crop, W, H), 'setsar=1');
       }
       if (part.kind === 'speed' || part.kind === 'compat') vf.push(`fps=${rate}`);
       // Start a quarter frame early so ffprobe's rounded timestamp never drops the first frame.
@@ -618,12 +704,85 @@ function assignAudioOutpoints(entries) {
   });
 }
 
+// The crop bitstream filter replaces the SPS crop; it does not add to it. Encoder padding
+// (1080 stored as 1088, for example) is already a crop, so a requested crop has to be added
+// to those offsets or the picture comes out a few pixels too tall.
+const headerCropCache = new Map();
+
+function cropUnit(pixFmt) {
+  const fmt = pixFmt || '';
+  if (fmt.includes('420')) return { x: 2, y: 2 };
+  if (fmt.includes('422')) return { x: 2, y: 1 };
+  return { x: 1, y: 1 };
+}
+
+function headerCrop(filePath, pixFmt) {
+  const hit = headerCropCache.get(filePath);
+  if (hit) return hit;
+  const pending = (async () => {
+    const { stderr } = await run(ffmpegPath, [
+      '-hide_banner', '-v', 'info', '-i', filePath,
+      '-map', '0:v:0', '-c', 'copy', '-frames:v', '1',
+      '-bsf:v', 'trace_headers', '-f', 'null', '-',
+    ]);
+    const raw = { left: 0, right: 0, top: 0, bottom: 0 };
+    const re = /(?:frame_crop|conf_win)_(left|right|top|bottom)_offset\s+\d+\s*=\s*(-?\d+)/g;
+    let m;
+    while ((m = re.exec(stderr))) raw[m[1]] = Number(m[2]);
+    const unit = cropUnit(pixFmt);
+    return {
+      left: raw.left * unit.x, right: raw.right * unit.x,
+      top: raw.top * unit.y, bottom: raw.bottom * unit.y,
+    };
+  })();
+  headerCropCache.set(filePath, pending);
+  return pending;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Export
 // ---------------------------------------------------------------------------------------------
 
 function samePath(a, b) {
   return path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+}
+
+async function concatEntries(plan, pieceInfo) {
+  const hasAudio = plan.ref.audio.length > 0;
+  const entries = [];
+  for (const p of plan.parts) {
+    if (p.type === 'copy') {
+      const pr = await cache.getProbe(p.path);
+      entries.push({
+        file: p.path, inpoint: p.inKf.pts + EPS, vOut: p.outKf ? p.outKf.dts - EPS : null, duration: p.duration,
+        aSeekRef: p.inKf.dts, inp: p.inKf.pts, grid: hasAudio ? await cache.getGrid(p.path) : null,
+        hash: pr.video.extradataHash,
+      });
+    } else if (p.audioMode === 'copy' && p.inKf && !pieceInfo[p.id]) {
+      // Audio extract does not render pieces whose audio is copied straight from the source.
+      entries.push({
+        file: p.path, inpoint: p.inKf.pts + EPS, vOut: null, duration: p.duration,
+        aFile: p.path, aInpoint: p.inKf.pts + EPS, aSeekRef: p.inKf.dts, inp: p.inKf.pts,
+        grid: hasAudio ? await cache.getGrid(p.path) : null, hash: null,
+      });
+    } else {
+      const info = pieceInfo[p.id];
+      const vStart = info.probe.video.startTime || 0;
+      const e = {
+        file: info.file, inpoint: vStart > 0.0005 ? vStart + EPS : null, vOut: null, duration: p.duration,
+        aSeekRef: null, inp: vStart, grid: info.grid, hash: info.probe.video.extradataHash,
+      };
+      if (p.audioMode === 'copy' && p.inKf) {
+        Object.assign(e, {
+          aFile: p.path, aInpoint: p.inKf.pts + EPS, aSeekRef: p.inKf.dts, inp: p.inKf.pts,
+          grid: hasAudio ? await cache.getGrid(p.path) : null,
+        });
+      }
+      entries.push(e);
+    }
+  }
+  if (hasAudio) assignAudioOutpoints(entries);
+  return entries;
 }
 
 /**
@@ -655,7 +814,7 @@ async function exportProject(project, outPath, { onProgress = () => {}, job, kee
   const ffLog = [];
   const WHAT = {
     smartcut: 'Re-encoding cut boundary', compat: 'Re-encoding to match format', image: 'Encoding image',
-    overlay: 'Rendering text & graphics',
+    overlay: 'Rendering text & graphics', crop: 'Cropping clip',
   };
 
   try {
@@ -686,33 +845,7 @@ async function exportProject(project, outPath, { onProgress = () => {}, job, kee
     }
 
     const hasAudio = plan.ref.audio.length > 0;
-    const entries = [];
-    for (const p of plan.parts) {
-      if (p.type === 'copy') {
-        const pr = await cache.getProbe(p.path);
-        entries.push({
-          file: p.path, inpoint: p.inKf.pts + EPS, vOut: p.outKf ? p.outKf.dts - EPS : null, duration: p.duration,
-          aSeekRef: p.inKf.dts, inp: p.inKf.pts, grid: hasAudio ? await cache.getGrid(p.path) : null,
-          hash: pr.video.extradataHash,
-        });
-      } else {
-        const info = pieceInfo[p.id];
-        const vStart = info.probe.video.startTime || 0;
-        const e = {
-          file: info.file, inpoint: vStart > 0.0005 ? vStart + EPS : null, vOut: null, duration: p.duration,
-          aSeekRef: null, inp: vStart, grid: info.grid, hash: info.probe.video.extradataHash,
-        };
-        if (p.audioMode === 'copy' && p.inKf) {
-          // Only the video was re-encoded: audio is read from the source exactly like a copied part.
-          Object.assign(e, {
-            aFile: p.path, aInpoint: p.inKf.pts + EPS, aSeekRef: p.inKf.dts, inp: p.inKf.pts,
-            grid: hasAudio ? await cache.getGrid(p.path) : null,
-          });
-        }
-        entries.push(e);
-      }
-    }
-    if (hasAudio) assignAudioOutpoints(entries);
+    const entries = await concatEntries(plan, pieceInfo);
     // Byte-exact packets when every part shares the same codec headers; otherwise let the concat
     // demuxer put SPS/PPS in-band (h264_mp4toannexb) so decoders switch headers at the join.
     const autoConvert = entries.some((e) => !e.hash || e.hash !== entries[0].hash);
@@ -727,6 +860,14 @@ async function exportProject(project, outPath, { onProgress = () => {}, job, kee
     args.push('-map', '0:v:0');
     if (hasAudio) args.push('-map', '1:a');
     args.push('-c', 'copy', '-avoid_negative_ts', 'make_zero');
+    if (plan.outputCrop) {
+      const codec = plan.refProbe.video.codec;
+      const bsf = codec === 'hevc' ? 'hevc_metadata' : 'h264_metadata';
+      const c = plan.outputCrop;
+      const ex = await headerCrop(plan.refProbe.path, plan.refProbe.video.pixFmt);
+      // Header crop: the frames are copied unchanged and the picture simply becomes smaller.
+      args.push('-bsf:v', `${bsf}=crop_left=${c.left + ex.left}:crop_right=${c.right + ex.right}:crop_top=${c.top + ex.top}:crop_bottom=${c.bottom + ex.bottom}`);
+    }
     if (CONTAINERS[ext].mov) args.push('-movflags', '+faststart');
     args.push('-f', CONTAINERS[ext].muxer, tmpOut);
 
@@ -753,7 +894,11 @@ async function exportProject(project, outPath, { onProgress = () => {}, job, kee
     onProgress({ stage: 'verify', fraction: 1, detail: 'Verifying output with ffprobe…' });
     const verification = await verifyOutput(outPath, plan, pieceInfo);
     // Input #0 is the video list and only its video is mapped: audio tracks of rendered pieces appearing there are ignored.
-    const benign = (l) => /Thread message queue blocking/.test(l) || /^\[in#0\/concat[^\]]*\] New audio stream/.test(l.trim());
+    const benign = (l) => /Thread message queue blocking/.test(l)
+      || /^\[in#0\/concat[^\]]*\] New audio stream/.test(l.trim())
+      // OBS writes 4 padding bytes after the AVCC. The crop filter rewrites that header and
+      // reports the padding; the cropped file still decodes and the kept pixels match.
+      || /bytes left at end of AVCC header/.test(l);
     verification.ffmpegWarnings = ffLog.filter((l) => l.trim() && !/^\s*(frame|size)=/.test(l) && !benign(l)).slice(0, 50);
     verification.elapsedMs = Date.now() - started;
     verification.autoConvert = autoConvert;
@@ -797,12 +942,20 @@ async function verifyOutput(outPath, plan, pieceInfo) {
   const expSize = expVideo + expAudio;
   const rel = (a, b) => (b ? Math.abs(a - b) / b : 1);
   const tolDur = 3 / rv.fps + 0.06;
+  const crop = plan.outputCrop;
+  const expW = crop ? crop.width : rv.width;
+  const expH = crop ? crop.height : rv.height;
   const ra = plan.refProbe.audio;
   const audioStr = (arr) => (arr.length ? arr.map((a) => `${C.codecLabel(a.codec)} ${a.sampleRate} Hz ${a.channels} ch`).join(' + ') : 'none');
 
   const checks = [
     { label: 'Video codec', source: `${C.codecLabel(rv.codec)} ${rv.profile}`, output: `${C.codecLabel(ov.codec)} ${ov.profile}`, ok: ov.codec === rv.codec && ov.profile === rv.profile },
-    { label: 'Resolution', source: `${rv.width}×${rv.height}`, output: `${ov.width}×${ov.height}`, ok: ov.width === rv.width && ov.height === rv.height },
+    {
+      label: 'Resolution',
+      source: crop ? `${rv.width}×${rv.height} cropped to ${expW}×${expH}` : `${rv.width}×${rv.height}`,
+      output: `${ov.width}×${ov.height}`,
+      ok: ov.width === expW && ov.height === expH,
+    },
     { label: 'Frame rate', source: `${C.fpsLabel(rv.fps)} fps`, output: `${C.fpsLabel(ov.fps)} fps`, ok: Math.abs(ov.fps - rv.fps) < 0.01 },
     { label: 'Pixel format', source: rv.pixFmt, output: ov.pixFmt, ok: ov.pixFmt === rv.pixFmt },
     {
@@ -919,6 +1072,85 @@ async function deepVerify(plan, outPath, { job, onProgress = () => {} } = {}) {
   };
 }
 
+const AUDIO_IN_M4A = new Set(['aac', 'mp3', 'ac3', 'eac3', 'alac']);
+
+/** One clip's audio, stream-copied. The video file is not modified. */
+async function extractClipAudio(filePath, inSec, outSec, outPath, { job } = {}) {
+  const pr = await cache.getProbe(filePath);
+  if (!pr.audio.length) throw new Error('This clip has no audio track.');
+  const codec = pr.audio[0].codec;
+  const ext = path.extname(outPath).toLowerCase();
+  if (ext === '.m4a' && !AUDIO_IN_M4A.has(codec)) {
+    throw new Error(`This audio is ${codec}, which does not fit in an M4A file. Save it as .mkv instead.`);
+  }
+  await run(ffmpegPath, [
+    '-hide_banner', '-nostdin', '-y', '-v', 'error',
+    '-i', filePath, '-ss', f6(Math.max(0, inSec)), '-to', f6(outSec),
+    '-vn', '-map', '0:a:0', '-c:a', 'copy', outPath,
+  ], { job });
+  return { outPath, codec };
+}
+
+/**
+ * The timeline's audio, exactly as an export would join it (mute, volume and speed included),
+ * stream-copied into one file. Video files are not modified.
+ */
+async function extractTimelineAudio(project, outPath, { onProgress = () => {}, job, assets = {} } = {}) {
+  const plan = await buildPlan(project);
+  if (plan.errors.length) throw new Error(plan.errors.join('\n'));
+  if (!plan.ref || !plan.ref.audio.length) throw new Error('This project has no audio.');
+  const codec = plan.ref.audio[0].codec;
+  const ext = path.extname(outPath).toLowerCase();
+  if (ext === '.m4a' && !AUDIO_IN_M4A.has(codec)) {
+    throw new Error(`This audio is ${codec}, which does not fit in an M4A file. Save it as .mkv instead.`);
+  }
+  const sources = [...new Set(plan.parts.map((p) => p.path))];
+  if (sources.some((s) => samePath(s, outPath))) throw new Error('The output file must not be one of the source files.');
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'lossless-studio-'));
+  const tmpOut = path.join(path.dirname(outPath), `${path.basename(outPath, ext)}.extracting${ext}`);
+  const pieceInfo = {};
+  try {
+    const need = plan.parts.filter((p) => p.audioMode === 'encode');
+    const overlayFiles = {};
+    let n = 0;
+    for (const p of need) {
+      for (const o of p.overlays || []) {
+        if (overlayFiles[o.id] || !assets[o.id]) continue;
+        const f = path.join(tmpDir, `overlay_${++n}.png`);
+        await fsp.writeFile(f, Buffer.from(assets[o.id]));
+        overlayFiles[o.id] = f;
+      }
+    }
+    const videoExt = suggestExt(plan.ref);
+    for (let i = 0; i < need.length; i++) {
+      const p = need[i];
+      onProgress({ fraction: i / (need.length + 1), detail: `Preparing audio — ${p.label} (${i + 1}/${need.length})` });
+      pieceInfo[p.id] = await renderPiece(p, {
+        refProbe: plan.refProbe, ext: videoExt, tmpDir, job, overlayFiles, onPieceProgress: () => {},
+      });
+    }
+    onProgress({ fraction: need.length / (need.length + 1), detail: 'Copying audio…' });
+    const entries = await concatEntries(plan, pieceInfo);
+    const list = path.join(tmpDir, 'audio.txt');
+    await fsp.writeFile(list, concatList(entries, 'a'), 'utf8');
+    await run(ffmpegPath, [
+      '-hide_banner', '-nostdin', '-y', '-v', 'error',
+      '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', tmpOut,
+    ], { job });
+    if (fs.existsSync(outPath)) await fsp.unlink(outPath);
+    await fsp.rename(tmpOut, outPath);
+    onProgress({ fraction: 1, detail: 'Audio extracted.' });
+    return { outPath, codec };
+  } catch (e) {
+    try { if (fs.existsSync(tmpOut)) await fsp.unlink(tmpOut); } catch { /* ignore */ }
+    throw e;
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 module.exports = {
   buildPlan, serializePlan, exportProject, deepVerify, verifyOutput, containerSupports, suggestExt, CONTAINERS,
+  extractClipAudio, extractTimelineAudio,
 };

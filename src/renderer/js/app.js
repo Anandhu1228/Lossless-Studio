@@ -1,6 +1,7 @@
 import {
   store, subscribe, emit, commit, undo, redo, canUndo, canRedo, clearHistory, layout, totalDuration, frameDur,
   nearestKeyframe, quantizeFrame, projectSummary, serializeProject, isImageClip, projectFrameDur, selectedOverlay,
+  frameSize, clipCropInfo, globalCropInfo,
 } from './store.js';
 import { $, h, toast, toastOnce, modal, debounce, fmtTime, uid, setIcon, icon, clamp } from './util.js';
 import { formatOf, compareFormats, canReencodeTo, codecLabel, fpsLabel } from '../../shared/compat.mjs';
@@ -9,7 +10,7 @@ import { Timeline, MIN_PPS, MAX_PPS } from './timeline.js';
 import { renderLibrary, libraryReference } from './library.js';
 import { renderInspector } from './inspector.js';
 import { openExportDialog } from './exportDialog.js';
-import { newText, newShape, newMask, isActive } from './overlays.js';
+import { newText, newShape, newMask, isActive, renderOverlayAssets } from './overlays.js';
 import { OverlayEditor } from './overlayEditor.js';
 import { renderCatalogs, setupLibraryTabs, showTab } from './catalog.js';
 
@@ -334,6 +335,103 @@ function nudgeOverlay(o, dx, dy) {
   });
 }
 
+function setClipCrop(id, crop) {
+  commit((doc) => { const c = doc.clips.find((x) => x.id === id); if (c) c.crop = crop; });
+}
+
+function setGlobalCrop(crop) {
+  commit((doc) => { doc.settings.crop = crop; });
+}
+
+async function extractAudio(clipId) {
+  const project = exportProjectData();
+  const clip = clipId ? store.doc.clips.find((c) => c.id === clipId) : null;
+  const media = clip && store.media.get(clip.mediaId);
+  const codec = clipId
+    ? (media && media.probe && media.probe.audio[0] && media.probe.audio[0].codec)
+    : (store.doc.reference && store.doc.reference.audio[0] && store.doc.reference.audio[0].codec);
+  if (!codec) { toast('There is no audio to extract.', 'warn'); return; }
+  const ext = ['aac', 'mp3', 'ac3', 'eac3', 'alac'].includes(codec) ? '.m4a' : '.mkv';
+  const name = clipId ? `${media.name.replace(/\.[^.]+$/, '')} audio` : `${store.doc.name} audio`;
+  const outPath = await api.saveAudioDialog(name, ext);
+  if (!outPath) return;
+  const dlg = modal({
+    title: clipId ? 'Extracting clip audio' : 'Extracting timeline audio',
+    body: h('div', {}, 'Copying the audio. The video is not changed, and its audio stays on the timeline.'),
+    buttons: [{ label: 'Cancel', value: 'cancel' }],
+    dismissValue: 'cancel',
+    handle: true,
+  });
+  let cancelled = false;
+  dlg.promise.then((v) => { if (v === 'cancel') { cancelled = true; api.cancelExport(); } });
+  const off = api.onAudioProgress((p) => { if (p && p.detail) dlg.body.textContent = p.detail; });
+  try {
+    const used = new Set();
+    if (!clipId) {
+      const plan = await api.planExport(project);
+      for (const p of plan.parts) for (const o of p.overlays || []) used.add(o.id);
+    }
+    const overlays = store.doc.overlays.filter((o) => used.has(o.id));
+    const ref = store.doc.reference;
+    const assets = overlays.length && ref ? await renderOverlayAssets(overlays, ref.width, ref.height) : {};
+    const res = await api.extractAudio({ project, clipId, outPath, assets });
+    off();
+    if (cancelled || (res && res.cancelled)) { dlg.close(null); return; }
+    dlg.body.replaceChildren(h('div', { class: 'reason' }, `Saved ${outPath}. The audio was copied as-is (${res.codec}). Your video still has its audio.`));
+    dlg.setButtons([
+      { label: 'Show in folder', onClick: () => api.showItem(outPath) },
+      { label: 'Done', kind: 'primary', onClick: () => dlg.close(true) },
+    ]);
+  } catch (e) {
+    off();
+    if (cancelled) { dlg.close(null); return; }
+    dlg.body.replaceChildren(h('div', { class: 'errorbox' }, cleanError(e)));
+    dlg.setButtons([{ label: 'Close', kind: 'primary', onClick: () => dlg.close(null) }]);
+  }
+}
+
+function syncCropPreview() {
+  const frame = $('#frame');
+  const view = $('#cropView');
+  if (!frame || !view || !player) return;
+  const ref = store.doc.reference;
+  const { width: W, height: H } = frameSize();
+  const at = ref ? (layout().find((x) => player.time < x.end - 1e-4) || null) : null;
+  const own = at && !isImageClip(at.clip) ? clipCropInfo(at.clip, at.media) : null;
+  const crop = ref ? (own || globalCropInfo()) : null;
+  // Called on every preview frame. Rewriting styles when nothing changed makes the hidden
+  // video drop its decoded frame, so joins stall for about a second.
+  const sig = !crop ? `full:${W}x${H}`
+    : crop.mode === 'remove' ? `rm:${crop.left},${crop.top},${crop.width}x${crop.height}`
+    : `${crop.mode}:${crop.left},${crop.top},${crop.right},${crop.bottom},${crop.color}:${W}x${H}`;
+  if (syncCropPreview.sig === sig) return;
+  syncCropPreview.sig = sig;
+  view.style.cssText = '';
+  frame.classList.remove('crop-fit', 'crop-fill');
+  if (!ref) { frame.style.aspectRatio = '16 / 9'; frame.style.background = '#000'; return; }
+  if (!crop) { frame.style.aspectRatio = `${W} / ${H}`; frame.style.background = '#000'; return; }
+  if (crop.mode === 'remove') {
+    frame.style.aspectRatio = `${crop.width} / ${crop.height}`;
+    frame.style.background = '#000';
+    view.style.left = `${(-crop.left / crop.width) * 100}%`;
+    view.style.top = `${(-crop.top / crop.height) * 100}%`;
+    view.style.width = `${(W / crop.width) * 100}%`;
+    view.style.height = `${(H / crop.height) * 100}%`;
+    return;
+  }
+  frame.style.aspectRatio = `${W} / ${H}`;
+  frame.style.background = crop.mode === 'fit' ? crop.color : '#000';
+  frame.classList.add(crop.mode === 'fill' ? 'crop-fill' : 'crop-fit');
+  view.style.clipPath = `inset(${(crop.top / H) * 100}% ${(crop.right / W) * 100}% ${(crop.bottom / H) * 100}% ${(crop.left / W) * 100}%)`;
+  if (crop.mode === 'fill') {
+    const s = Math.max(W / crop.width, H / crop.height);
+    view.style.transformOrigin = `${((crop.left + crop.width / 2) / W) * 100}% ${((crop.top + crop.height / 2) / H) * 100}%`;
+    view.style.transform = `scale(${s})`;
+  } else {
+    view.style.transform = `translate(${((crop.right - crop.left) / 2 / W) * 100}%, ${((crop.bottom - crop.top) / 2 / H) * 100}%)`;
+  }
+}
+
 function updateImageClip(id, patch) {
   commit((doc) => { const c = doc.clips.find((x) => x.id === id); if (c) Object.assign(c, patch); });
 }
@@ -498,6 +596,11 @@ function syncToolbar() {
   const pill = $('#losslessStatus');
   if (!store.doc.clips.length) { pill.className = 'status-pill ok'; pill.textContent = 'Lossless'; pill.title = 'Exports use ffmpeg stream copy.'; }
   else if (s.blocked) { pill.className = 'status-pill bad'; pill.textContent = `${s.blocked} clip${s.blocked > 1 ? 's' : ''} not joinable`; pill.title = 'Some clips do not match the project format. Select them for options.'; }
+  else if (s.crop && !s.reencode && !s.partial && !s.images && !(s.overlaySeconds > 0)) {
+    pill.className = 'status-pill ok';
+    pill.textContent = `Lossless · crop ${s.crop}`;
+    pill.title = 'Crop all removes the edges when you export. The frames are still stream-copied.';
+  }
   else if (s.reencode || s.partial || s.images || s.overlaySeconds > 0) {
     const parts = [];
     if (s.reencode + s.partial) parts.push(`${s.reencode + s.partial} clip${s.reencode + s.partial > 1 ? 's' : ''}`);
@@ -508,8 +611,6 @@ function syncToolbar() {
     pill.title = 'Only the flagged clips, images, cut boundaries and the keyframe-aligned spans under text/graphics are re-encoded; everything else is stream-copied.';
   }
   else { pill.className = 'status-pill ok'; pill.textContent = s.audio ? 'Lossless video' : 'Lossless'; pill.title = s.audio ? `Video is 100% stream-copied. Audio is re-encoded in ${s.audio} clip(s).` : 'Video and audio are 100% stream-copied.'; }
-  const ref = store.doc.reference;
-  $('#frame').style.aspectRatio = ref ? `${ref.width} / ${ref.height}` : '16 / 9';
   if (sel) {
     $('#volumeRange').value = String(Math.round((sel.clip.volume ?? 1) * 100));
     $('#volumeVal').textContent = `${Math.round((sel.clip.volume ?? 1) * 100)}%`;
@@ -547,8 +648,12 @@ function onChange(kind) {
         onDeleteOverlay: deleteOverlay, onDuplicateOverlay: duplicateOverlay, onReorderOverlay: reorderOverlay,
         onImageFit: (id, fit) => updateImageClip(id, { fit }),
         onImageDuration: (id, d) => updateImageClip(id, { out: (store.doc.clips.find((c) => c.id === id)?.in || 0) + d }),
+        onClipCrop: setClipCrop,
+        onGlobalCrop: setGlobalCrop,
+        onExtractAudio: extractAudio,
       });
       syncToolbar();
+      syncCropPreview();
     });
   }
   overlayEditor.render();
@@ -704,9 +809,9 @@ function onKey(e) {
 async function init() {
   setupIcons();
   try { store.info = await api.appInfo(); } catch { store.info = { encoders: [] }; }
-  player = new VirtualPlayer($('#frame'));
+  player = new VirtualPlayer($('#cropView'));
   const select = (id) => { if (store.ui.selected !== id) { store.ui.selected = id; emit('ui'); } };
-  overlayEditor = new OverlayEditor($('#frame'), player, {
+  overlayEditor = new OverlayEditor($('#cropView'), player, {
     onSelect: select,
     onEditText: (id) => { select(id); store.ui.focusText = true; emit('ui'); },
   });
@@ -731,6 +836,7 @@ async function init() {
     $('#tcNow').textContent = fmtTime(t);
     timeline.setTime(t);
     if (player.playing) timeline.followPlayhead();
+    syncCropPreview();
   });
   player.on('state', (playing) => setIcon($('#btnPlay'), playing ? 'pause' : 'play'));
   subscribe(onChange);

@@ -1,4 +1,5 @@
 import { compareFormats } from '../../shared/compat.mjs';
+import { normalizeCrop } from '../../shared/crop.mjs';
 import { overlayExportData } from './overlays.js';
 
 /**
@@ -98,6 +99,34 @@ export function projectFrameDur() {
   return 1 / ((store.doc.reference && store.doc.reference.fps) || 30);
 }
 
+export function frameSize() {
+  const r = store.doc.reference;
+  return { width: (r && r.width) || 1920, height: (r && r.height) || 1080 };
+}
+
+/** A clip's own crop, in that clip's pixels for fit/fill and in project pixels for remove. */
+export function clipCropInfo(clip, media = store.media.get(clip.mediaId)) {
+  if (!clip || !clip.crop || isImageClip(clip)) return null;
+  const ref = frameSize();
+  const src = media && media.probe && media.probe.video;
+  const mode = clip.crop.mode === 'fit' || clip.crop.mode === 'fill' ? clip.crop.mode : 'remove';
+  const width = mode === 'remove' ? ref.width : ((src && src.width) || ref.width);
+  const height = mode === 'remove' ? ref.height : ((src && src.height) || ref.height);
+  const n = normalizeCrop({ ...clip.crop, mode }, width, height);
+  return n && !n.error ? n : null;
+}
+
+export function anyClipCrop() {
+  return store.doc.clips.some((c) => clipCropInfo(c));
+}
+
+/** Project-wide crop & remove. Off while any clip has its own crop. */
+export function globalCropInfo() {
+  if (anyClipCrop()) return null;
+  const n = normalizeCrop({ ...(store.doc.settings.crop || {}), mode: 'remove' }, frameSize().width, frameSize().height);
+  return n && !n.error ? n : null;
+}
+
 // ------------------------------------------------------------------------------------------------
 // Derived data
 // ------------------------------------------------------------------------------------------------
@@ -177,15 +206,26 @@ export function clipStatus(clip, media = store.media.get(clip.mediaId), ref = st
     return s;
   }
   if (media.status !== 'ready') return s;
+  const own = clipCropInfo(clip, media);
+  if (own && own.mode === 'remove') {
+    s.notes.push(`Crop & remove: lossless cut to ${own.width}×${own.height}. Every video clip must use this same crop, and Crop all is turned off.`);
+  }
   s.compat = ref ? compareFormats(media.fmt, ref) : [];
   if (s.compat.length) {
     if (clip.reencode === 'compat') {
       s.video = 'encode';
       s.notes.push(`Re-encoded to match the project format (${s.compat.join(', ')}).`);
+      if (own && own.mode !== 'remove') s.notes.push(own.mode === 'fill' ? 'Crop & fill is included in that re-encode.' : 'Crop & fit is included in that re-encode.');
     } else {
       s.blocked = true;
       s.notes.push(`Cannot be joined losslessly: ${s.compat.join(', ')}.`);
     }
+  } else if (own && own.mode !== 'remove') {
+    s.video = 'encode';
+    s.notes.push(own.mode === 'fill'
+      ? 'Crop & fill: this clip is re-encoded so the cropped area fills the frame.'
+      : `Crop & fit: this clip is re-encoded. The picture stays 1:1 and the border is ${own.color}.`);
+    if ((clip.speed || 1) !== 1) s.notes.push(`Speed ${clip.speed}× is included in that re-encode.`);
   } else if ((clip.speed || 1) !== 1) {
     s.video = 'encode';
     s.notes.push(`Speed ${clip.speed}× re-encodes this clip (libx264 CRF 14, slow).`);
@@ -231,7 +271,11 @@ export function projectSummary() {
   }
   const ov = overlayEncodeRanges();
   const overlaySeconds = ov.filter((r) => !r.already).reduce((a, r) => a + (r.end - r.start), 0);
-  return { reencode, partial, audio, blocked, images, overlays: store.doc.overlays.length, overlaySeconds };
+  const g = globalCropInfo();
+  return {
+    reencode, partial, audio, blocked, images, overlays: store.doc.overlays.length, overlaySeconds,
+    crop: g ? `${g.width}×${g.height}` : null,
+  };
 }
 
 /**
@@ -287,11 +331,13 @@ export function exportProjectData() {
   return {
     name: store.doc.name,
     reference: store.doc.reference,
+    crop: anyClipCrop() ? null : (store.doc.settings.crop || null),
     clips: store.doc.clips.map((c) => (isImageClip(c)
       ? { id: c.id, kind: 'image', path: store.media.get(c.mediaId)?.path, in: c.in, out: c.out, fit: c.fit || 'contain' }
       : {
         id: c.id, path: store.media.get(c.mediaId)?.path, in: c.in, out: c.out,
         muted: !!c.muted, volume: c.volume ?? 1, speed: c.speed || 1, reencode: c.reencode || null,
+        crop: c.crop || null,
       })),
     overlays: store.doc.overlays.map((o) => overlayExportData(o, H)),
   };

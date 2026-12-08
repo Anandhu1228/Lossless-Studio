@@ -34,6 +34,7 @@
       "main.js",
       "preload.js",
       "package.json",
+      "build/icon.png",
       "src/**/*",
       "!node_modules/ffprobe-static/bin/darwin/**",
       "!node_modules/ffprobe-static/bin/linux/**",
@@ -44,6 +45,7 @@
       "node_modules/ffprobe-static/**"
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         { "target": "nsis", "arch": ["x64"] },
         { "target": "portable", "arch": ["x64"] }

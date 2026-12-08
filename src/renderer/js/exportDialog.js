@@ -37,12 +37,13 @@ function bigBadge(lossless, title, sub) {
 
 function planBadge(plan) {
   const enc = plan.parts.filter((p) => p.videoMode === 'encode');
+  const cropNote = plan.outputCrop ? ` Crop & remove cuts the picture to ${plan.outputCrop.width}×${plan.outputCrop.height} without re-encoding.` : '';
   if (!enc.length) {
-    return bigBadge(true, 'Lossless: video stream copied',
-      plan.audioReencoded ? 'Audio is re-encoded only where clips are muted or have a volume change.' : 'Every frame is copied bit-for-bit from your originals.');
+    return bigBadge(true, plan.outputCrop ? 'Lossless, with crop & remove' : 'Lossless: video stream copied',
+      (plan.audioReencoded ? 'Audio is re-encoded only where clips are muted or have a volume change.' : 'Every frame is copied bit-for-bit from your originals.') + cropNote);
   }
   return bigBadge(false, `Not fully lossless: ${enc.length} segment${enc.length > 1 ? 's' : ''} will be re-encoded`,
-    'Only the segments listed below are re-encoded; everything else is stream-copied.');
+    `Only the segments listed below are re-encoded; everything else is stream-copied.${cropNote}`);
 }
 
 export async function openExportDialog() {
