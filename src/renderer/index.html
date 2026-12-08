@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Lossless Studio</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <span>Lossless Studio</span>
+    </div>
+    <input id="projectName" class="project-name" spellcheck="false" value="Untitled project" aria-label="Project name">
+    <div id="losslessStatus" class="status-pill ok" title="">Lossless</div>
+    <div class="spacer"></div>
+    <span id="saveState" class="save-state"></span>
+    <button id="btnNew" class="btn ghost" title="New project">New</button>
+    <button id="btnOpen" class="btn ghost" title="Open project (Ctrl+O)">Open</button>
+    <button id="btnSave" class="btn ghost" title="Save project (Ctrl+S)">Save</button>
+    <button id="btnExport" class="btn primary" title="Export (Ctrl+E)"></button>
+  </header>
+
+  <main id="workspace">
+    <aside id="library" class="panel">
+      <nav class="lib-tabs" role="tablist">
+        <button class="lib-tab on" data-tab="media" role="tab"><span class="ti" data-icon="media"></span>Media</button>
+        <button class="lib-tab" data-tab="text" role="tab"><span class="ti" data-icon="text"></span>Text</button>
+        <button class="lib-tab" data-tab="graphics" role="tab"><span class="ti" data-icon="shapes"></span>Graphics</button>
+      </nav>
+      <div class="lib-pane" data-pane="media">
+        <div class="panel-head">
+          <h2>Your media</h2>
+          <button id="btnImport" class="btn primary small" title="Import videos and images (Ctrl+I)"></button>
+        </div>
+        <div id="mediaList" class="media-list"></div>
+        <div id="libraryEmpty" class="library-empty">
+          <div class="drop-icon"></div>
+          <p>Drag &amp; drop videos or images here</p>
+          <p class="hint">or click <b>Import</b>. Files are never modified.</p>
+        </div>
+      </div>
+      <div class="lib-pane hidden" data-pane="text" id="textPane"></div>
+      <div class="lib-pane hidden" data-pane="graphics" id="graphicsPane"></div>
+    </aside>
+
+    <section id="preview">
+      <div id="stage" class="stage">
+        <div id="frame" class="frame">
+          <div id="stageEmpty" class="stage-empty">Add clips to the timeline to preview them</div>
+        </div>
+      </div>
+      <div class="player-bar">
+        <div class="tc"><span id="tcNow">00:00.00</span><span class="sep">/</span><span id="tcDur">00:00.00</span></div>
+        <div class="transport">
+          <button id="btnHome" class="icon-btn" title="Go to start (Home)"></button>
+          <button id="btnPrevFrame" class="icon-btn" title="Previous frame (←)"></button>
+          <button id="btnPlay" class="icon-btn play" title="Play / pause (Space)"></button>
+          <button id="btnNextFrame" class="icon-btn" title="Next frame (→)"></button>
+          <button id="btnEnd" class="icon-btn" title="Go to end (End)"></button>
+        </div>
+        <div class="sim-note" title="The preview plays your original files directly with two alternating video players. The exported file is produced by ffmpeg stream copy and is the exact result.">
+          Preview is a close simulation — the exported file is the exact result.
+        </div>
+      </div>
+    </section>
+
+    <aside id="inspector" class="panel"></aside>
+  </main>
+
+  <section id="timeline">
+    <div class="tl-toolbar">
+      <button id="btnUndo" class="tool" title="Undo (Ctrl+Z)"></button>
+      <button id="btnRedo" class="tool" title="Redo (Ctrl+Y)"></button>
+      <span class="divider"></span>
+      <button id="btnSplit" class="tool" title="Split at playhead (S)"></button>
+      <button id="btnDelete" class="tool" title="Delete clip, closing the gap (Del)"></button>
+      <button id="btnMute" class="tool" title="Mute clip (M)"></button>
+      <div class="pop-wrap">
+        <button id="btnVolume" class="tool" title="Clip volume (audio-only re-encode)"></button>
+        <div id="volumePop" class="popover hidden">
+          <div class="pop-title">Clip volume <span id="volumeVal">100%</span></div>
+          <input id="volumeRange" type="range" min="0" max="200" step="5" value="100">
+          <div class="pop-note">Changing volume re-encodes this clip's audio only (AAC 256 kb/s). The video stays stream-copied.</div>
+        </div>
+      </div>
+      <div class="pop-wrap">
+        <button id="btnSpeed" class="tool" title="Clip speed (re-encodes the clip)"></button>
+        <div id="speedPop" class="popover hidden"></div>
+      </div>
+      <span class="divider"></span>
+      <button id="btnSnap" class="tool toggle on" title="Snapping"></button>
+      <label class="smartcut" title="Off: trims and splits snap to keyframes (100% stream copy). On: cut on any frame; only the partial GOP at each cut is re-encoded.">
+        <input id="chkSmartCut" type="checkbox">
+        <span>Frame-accurate (smart cut)</span>
+        <span id="smartCutWarn" class="badge warn hidden">re-encodes cut GOPs</span>
+      </label>
+      <div class="spacer"></div>
+      <span id="tlInfo" class="tl-info"></span>
+      <button id="btnZoomOut" class="tool" title="Zoom out (Ctrl+scroll)"></button>
+      <input id="zoomRange" class="zoom-range" type="range" min="0" max="1000" value="300" aria-label="Zoom">
+      <button id="btnZoomIn" class="tool" title="Zoom in (Ctrl+scroll)"></button>
+      <button id="btnFit" class="tool" title="Zoom to fit"></button>
+    </div>
+    <div class="tl-main">
+      <div class="tl-heads">
+        <div class="head ruler-head"></div>
+        <div class="head overlay-head" title="Text &amp; graphics"></div>
+        <div class="head video-head" title="Video"></div>
+        <div class="head audio-head" title="Audio"></div>
+      </div>
+      <div id="tlArea" class="tl-area">
+        <canvas id="tlCanvas" class="tl-canvas"></canvas>
+        <div id="tlScroll" class="tl-scroll">
+          <div id="tlContent" class="tl-content">
+            <div id="tlClips" class="tl-clips"></div>
+            <div id="tlInsert" class="tl-insert hidden"></div>
+            <div id="tlSnap" class="tl-snapline hidden"></div>
+            <div id="tlPlayhead" class="tl-playhead"><div class="ph-head"></div></div>
+            <div id="tlTip" class="tl-tip hidden"></div>
+          </div>
+        </div>
+        <div id="tlEmpty" class="tl-empty">Drag media here to start editing</div>
+      </div>
+    </div>
+  </section>
+
+  <div id="toasts"></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,312 @@
+import { compareFormats } from '../../shared/compat.mjs';
+import { overlayExportData } from './overlays.js';
+
+/**
+ * media: Map<id, MediaItem> (library, not part of undo history)
+ *   MediaItem = { id, path, name, url, kind: 'video'|'image', status: 'probing'|'ready'|'error', error, probe, fmt,
+ *                 kf: { times[], videoStart, videoEnd } | null, thumbs: [{t,url}], wave: Float32Array|null }
+ * doc: the undoable document
+ *   clips: [{ id, mediaId, in, out, muted, volume, speed, reencode: null|'compat' }]  (in/out in source seconds)
+ *          image clips: { id, mediaId, kind: 'image', in: 0, out: duration, fit: 'contain'|'cover' }
+ *   overlays: text / shapes / masks on the timeline (see overlays.js); array order = stacking order
+ *   reference: { ...formatOf(probe), source } — the format every clip must match for a lossless join
+ */
+export const store = {
+  media: new Map(),
+  mediaOrder: [],
+  doc: { name: 'Untitled project', clips: [], overlays: [], reference: null, settings: { smartCut: false, snap: true } },
+  ui: { selected: null, time: 0, filePath: null },
+  info: { encoders: [] },
+};
+
+const listeners = new Set();
+export function subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }
+export function emit(kind) { for (const fn of listeners) fn(kind); }
+
+const past = [];
+const future = [];
+const snap = () => JSON.stringify({
+  clips: store.doc.clips, overlays: store.doc.overlays, reference: store.doc.reference, settings: store.doc.settings,
+});
+function restore(s) {
+  const o = JSON.parse(s);
+  store.doc.clips = o.clips;
+  store.doc.overlays = o.overlays || [];
+  store.doc.reference = o.reference;
+  store.doc.settings = o.settings;
+  const sel = store.ui.selected;
+  if (sel && !store.doc.clips.some((c) => c.id === sel) && !store.doc.overlays.some((x) => x.id === sel)) store.ui.selected = null;
+}
+
+/** Applies an undoable change. */
+export function commit(mutator) {
+  const before = snap();
+  mutator(store.doc);
+  normalize();
+  if (snap() === before) return;
+  past.push(before);
+  if (past.length > 200) past.shift();
+  future.length = 0;
+  emit('doc');
+}
+
+let gesture = null;
+/** Live changes during a drag; one history entry on endGesture(). */
+export function beginGesture() { gesture = snap(); }
+export function liveUpdate(mutator) { mutator(store.doc); emit('doc-live'); }
+export function endGesture() {
+  if (gesture == null) return;
+  normalize();
+  if (snap() !== gesture) { past.push(gesture); future.length = 0; }
+  gesture = null;
+  emit('doc');
+}
+export function cancelGesture() {
+  if (gesture == null) return;
+  restore(gesture);
+  gesture = null;
+  emit('doc');
+}
+
+export function undo() {
+  if (!past.length) return false;
+  future.push(snap());
+  restore(past.pop());
+  emit('doc');
+  return true;
+}
+export function redo() {
+  if (!future.length) return false;
+  past.push(snap());
+  restore(future.pop());
+  emit('doc');
+  return true;
+}
+export const canUndo = () => past.length > 0;
+export const canRedo = () => future.length > 0;
+export function clearHistory() { past.length = 0; future.length = 0; }
+
+function normalize() {
+  if (!store.doc.clips.some((c) => c.kind !== 'image')) store.doc.reference = null;
+}
+
+export const isImageClip = (c) => c.kind === 'image';
+export const selectedOverlay = () => store.doc.overlays.find((o) => o.id === store.ui.selected) || null;
+
+/** Frame duration of the project (reference) format. */
+export function projectFrameDur() {
+  return 1 / ((store.doc.reference && store.doc.reference.fps) || 30);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Derived data
+// ------------------------------------------------------------------------------------------------
+
+export function layout() {
+  let t = 0;
+  return store.doc.clips.map((clip, index) => {
+    const media = store.media.get(clip.mediaId);
+    const dur = Math.max(0, (clip.out - clip.in) / (clip.speed || 1));
+    const r = { clip, media, index, start: t, end: t + dur, dur };
+    t += dur;
+    return r;
+  });
+}
+
+export const totalDuration = () => layout().reduce((s, l) => s + l.dur, 0);
+
+export function frameDur(media) {
+  return 1 / ((media && media.probe && media.probe.video.fps) || 30);
+}
+
+function nearestIdx(arr, t) {
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] < t) lo = mid + 1; else hi = mid;
+  }
+  if (lo > 0 && Math.abs(arr[lo - 1] - t) <= Math.abs(arr[lo] - t)) return lo - 1;
+  return lo;
+}
+
+export function isKeyframe(media, t) {
+  if (!media || !media.kf || !media.kf.times.length) return false;
+  const i = nearestIdx(media.kf.times, t);
+  return Math.abs(media.kf.times[i] - t) <= frameDur(media) * 0.5;
+}
+
+export function isSourceEnd(media, t) {
+  return media && media.kf && t >= media.kf.videoEnd - frameDur(media) * 0.5;
+}
+
+/** Nearest keyframe strictly inside (lo, hi); optionally the source end counts as a cut point. */
+export function nearestKeyframe(media, t, lo = -Infinity, hi = Infinity, includeEnd = false) {
+  if (!media || !media.kf) return null;
+  const fd = frameDur(media);
+  const cands = media.kf.times.filter((k) => k > lo + fd * 0.5 && k < hi - fd * 0.5);
+  if (includeEnd && media.kf.videoEnd > lo + fd * 0.5 && media.kf.videoEnd <= hi + 1e-6) cands.push(media.kf.videoEnd);
+  if (!cands.length) return null;
+  return cands.reduce((best, k) => (Math.abs(k - t) < Math.abs(best - t) ? k : best), cands[0]);
+}
+
+export function quantizeFrame(media, t) {
+  const fd = frameDur(media);
+  const base = (media && media.kf && media.kf.videoStart) || 0;
+  return base + Math.round((t - base) / fd) * fd;
+}
+
+/** Whether a clip is cut with keyframe precision (stream copy) or needs re-encoding. */
+export function clipStatus(clip, media = store.media.get(clip.mediaId), ref = store.doc.reference) {
+  const s = { video: 'copy', audio: 'copy', notes: [], blocked: false, missing: false, partialFrames: 0, compat: [], image: false };
+  if (!media || media.status === 'error') {
+    s.missing = true;
+    s.blocked = true;
+    s.notes.push(media ? `Cannot read file: ${media.error}` : 'Media missing');
+    return s;
+  }
+  if (isImageClip(clip)) {
+    s.image = true;
+    s.video = 'encode';
+    if (!ref) {
+      s.blocked = true;
+      s.notes.push('Add a video clip first: images are encoded in the format of the timeline\'s videos.');
+    } else {
+      s.notes.push(`Image: encoded as a ${ref.width}×${ref.height} video segment matching the project format (CRF 14) with silent audio. Only this segment.`);
+    }
+    return s;
+  }
+  if (media.status !== 'ready') return s;
+  s.compat = ref ? compareFormats(media.fmt, ref) : [];
+  if (s.compat.length) {
+    if (clip.reencode === 'compat') {
+      s.video = 'encode';
+      s.notes.push(`Re-encoded to match the project format (${s.compat.join(', ')}).`);
+    } else {
+      s.blocked = true;
+      s.notes.push(`Cannot be joined losslessly: ${s.compat.join(', ')}.`);
+    }
+  } else if ((clip.speed || 1) !== 1) {
+    s.video = 'encode';
+    s.notes.push(`Speed ${clip.speed}× re-encodes this clip (libx264 CRF 14, slow).`);
+  } else if (media.kf) {
+    const fd = frameDur(media);
+    const inOk = isKeyframe(media, clip.in);
+    const outOk = isKeyframe(media, clip.out) || isSourceEnd(media, clip.out);
+    if (!inOk || !outOk) {
+      s.video = 'partial';
+      let frames = 0;
+      const times = media.kf.times;
+      if (!inOk) {
+        const next = times.find((k) => k > clip.in + fd * 0.5);
+        frames += Math.round(((next != null ? Math.min(next, clip.out) : clip.out) - clip.in) / fd);
+      }
+      if (!outOk) {
+        let prev = null;
+        for (const k of times) if (k < clip.out - fd * 0.5) prev = k;
+        frames += Math.round((clip.out - Math.max(prev ?? clip.in, clip.in)) / fd);
+      }
+      s.partialFrames = frames;
+      s.notes.push(`Frame-accurate cut: about ${frames} frames at the cut boundaries are re-encoded.`);
+    }
+  }
+  if (clip.muted) { s.audio = 'encode'; s.notes.push('Muted: a silent audio track is encoded; video is stream-copied.'); }
+  else if (Math.abs((clip.volume ?? 1) - 1) > 1e-6) { s.audio = 'encode'; s.notes.push(`Volume ${Math.round(clip.volume * 100)}%: audio re-encoded (AAC 256 kb/s); video is stream-copied.`); }
+  return s;
+}
+
+export function projectSummary() {
+  let reencode = 0;
+  let partial = 0;
+  let audio = 0;
+  let blocked = 0;
+  let images = 0;
+  for (const c of store.doc.clips) {
+    const s = clipStatus(c);
+    if (s.blocked) blocked++;
+    else if (s.image) images++;
+    else if (s.video === 'encode') reencode++;
+    else if (s.video === 'partial') partial++;
+    if (s.audio === 'encode' && !s.blocked) audio++;
+  }
+  const ov = overlayEncodeRanges();
+  const overlaySeconds = ov.filter((r) => !r.already).reduce((a, r) => a + (r.end - r.start), 0);
+  return { reencode, partial, audio, blocked, images, overlays: store.doc.overlays.length, overlaySeconds };
+}
+
+/**
+ * Timeline ranges re-encoded because of overlays, mirroring the exporter: inside a stream-copied
+ * clip an overlay re-encodes from the keyframe before it to the keyframe after it. Ranges on clips
+ * whose video is re-encoded anyway are marked `already` (no extra cost).
+ */
+export function overlayEncodeRanges() {
+  const ovs = store.doc.overlays;
+  if (!ovs.length) return [];
+  const out = [];
+  for (const l of layout()) {
+    const hits = ovs.filter((o) => o.start < l.end - 1e-6 && o.end > l.start + 1e-6);
+    if (!hits.length) continue;
+    const st = clipStatus(l.clip, l.media);
+    const m = l.media;
+    if (st.video === 'encode' || !m || !m.kf) {
+      out.push({ start: l.start, end: l.end, already: st.video === 'encode', clipId: l.clip.id });
+      continue;
+    }
+    const c = l.clip;
+    const fd = frameDur(m);
+    const cuts = [c.in, ...m.kf.times.filter((k) => k > c.in + fd * 0.5 && k < c.out - fd * 0.5), c.out];
+    const ranges = hits.map((o) => {
+      const a = c.in + Math.max(0, o.start - l.start);
+      const b = c.in + Math.min(l.dur, o.end - l.start);
+      let lo = 0;
+      for (let i = 0; i < cuts.length - 1; i++) if (cuts[i] <= a + 1e-4) lo = i;
+      let hi = cuts.length - 1;
+      for (let i = cuts.length - 1; i > lo; i--) if (cuts[i] >= b - 1e-4) hi = i;
+      return [cuts[lo], cuts[hi]];
+    }).sort((x, y) => x[0] - y[0]);
+    const merged = [];
+    for (const r of ranges) {
+      const last = merged[merged.length - 1];
+      if (last && r[0] <= last[1] + 1e-6) last[1] = Math.max(last[1], r[1]);
+      else merged.push([...r]);
+    }
+    for (const [a, b] of merged) out.push({ start: l.start + (a - c.in), end: l.start + (b - c.in), already: false, clipId: c.id });
+  }
+  return out;
+}
+
+/** Re-encoded ranges caused by one overlay (for the inspector / timeline badge). */
+export function overlayCost(o) {
+  const rs = overlayEncodeRanges().filter((r) => r.start < o.end - 1e-6 && r.end > o.start + 1e-6);
+  return { ranges: rs, seconds: rs.filter((r) => !r.already).reduce((a, r) => a + (r.end - r.start), 0) };
+}
+
+/** What the main process needs to export. */
+export function exportProjectData() {
+  const H = (store.doc.reference && store.doc.reference.height) || 1080;
+  return {
+    name: store.doc.name,
+    reference: store.doc.reference,
+    clips: store.doc.clips.map((c) => (isImageClip(c)
+      ? { id: c.id, kind: 'image', path: store.media.get(c.mediaId)?.path, in: c.in, out: c.out, fit: c.fit || 'contain' }
+      : {
+        id: c.id, path: store.media.get(c.mediaId)?.path, in: c.in, out: c.out,
+        muted: !!c.muted, volume: c.volume ?? 1, speed: c.speed || 1, reencode: c.reencode || null,
+      })),
+    overlays: store.doc.overlays.map((o) => overlayExportData(o, H)),
+  };
+}
+
+export function serializeProject() {
+  return JSON.stringify({
+    app: 'lossless-studio',
+    version: 1,
+    savedAt: new Date().toISOString(),
+    name: store.doc.name,
+    media: store.mediaOrder.map((id) => ({ id, path: store.media.get(id).path })),
+    clips: store.doc.clips,
+    overlays: store.doc.overlays,
+    reference: store.doc.reference,
+    settings: store.doc.settings,
+  }, null, 2);
+}

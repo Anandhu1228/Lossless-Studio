@@ -1,0 +1,763 @@
+import {
+  store, subscribe, emit, commit, undo, redo, canUndo, canRedo, clearHistory, layout, totalDuration, frameDur,
+  nearestKeyframe, quantizeFrame, projectSummary, serializeProject, isImageClip, projectFrameDur, selectedOverlay,
+} from './store.js';
+import { $, h, toast, toastOnce, modal, debounce, fmtTime, uid, setIcon, icon, clamp } from './util.js';
+import { formatOf, compareFormats, canReencodeTo, codecLabel, fpsLabel } from '../../shared/compat.mjs';
+import { VirtualPlayer } from './player.js';
+import { Timeline, MIN_PPS, MAX_PPS } from './timeline.js';
+import { renderLibrary, libraryReference } from './library.js';
+import { renderInspector } from './inspector.js';
+import { openExportDialog } from './exportDialog.js';
+import { newText, newShape, newMask, isActive } from './overlays.js';
+import { OverlayEditor } from './overlayEditor.js';
+import { renderCatalogs, setupLibraryTabs, showTab } from './catalog.js';
+
+const api = window.api;
+let player;
+let timeline;
+let overlayEditor;
+
+const basename = (p) => p.split(/[\\/]/).pop();
+const IMAGE_RE = /\.(png|jpe?g|webp|bmp)$/i;
+const kindOf = (p) => (IMAGE_RE.test(p) ? 'image' : 'video');
+const cleanError = (e) => String((e && e.message) || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+
+// ------------------------------------------------------------------------------------------------
+// Media import & analysis
+// ------------------------------------------------------------------------------------------------
+
+export async function importPaths(paths) {
+  const ids = [];
+  const fresh = [];
+  for (const p of paths) {
+    const existing = [...store.media.values()].find((m) => m.path.toLowerCase() === p.toLowerCase());
+    if (existing) { ids.push(existing.id); continue; }
+    const m = { id: uid('m'), path: p, name: basename(p), kind: kindOf(p), status: 'probing', thumbs: [], kf: null, wave: null };
+    store.media.set(m.id, m);
+    store.mediaOrder.push(m.id);
+    ids.push(m.id);
+    fresh.push(m);
+  }
+  emit('media');
+  await Promise.all(fresh.map((m) => analyze(m, true)));
+  return ids;
+}
+
+async function analyze(m, warnCompat) {
+  try {
+    const probe = await api.probe(m.path);
+    m.probe = probe;
+    m.url = probe.url;
+    m.fmt = formatOf(probe);
+    m.status = 'ready';
+  } catch (e) {
+    m.status = 'error';
+    m.error = cleanError(e);
+    emit('media');
+    toast(`Cannot import "${m.name}": ${m.error}`, 'error');
+    return;
+  }
+  if (m.kind === 'image') {
+    m.thumbs = [{ t: 0, url: m.url }];
+    emit('media');
+    return;
+  }
+  emit('media');
+  if (warnCompat) {
+    const ref = libraryReference(m.id);
+    const reasons = ref ? compareFormats(m.fmt, ref.fmt) : [];
+    if (reasons.length) {
+      toast(`"${m.name}" cannot be joined losslessly with ${ref.name === 'the timeline' ? 'the timeline' : `"${ref.name}"`}. Reason: ${reasons.join(', ')}`, 'warn', 9000);
+    }
+  }
+  api.keyframes(m.path).then((kf) => {
+    m.kf = kf;
+    // Untrimmed clips added before the scan finished end exactly at the last frame.
+    for (const c of store.doc.clips) {
+      if (c.mediaId === m.id && Math.abs(c.out - m.probe.duration) < 0.15) c.out = kf.videoEnd;
+    }
+    emit('media');
+    emit('doc-live');
+  }).catch((e) => toast(`Keyframe scan failed for "${m.name}": ${cleanError(e)}`, 'error'));
+  api.thumbnails(m.path).then((t) => { m.thumbs = t || []; emit('media'); }).catch(() => {});
+  api.waveform(m.path).then((w) => { m.wave = w ? new Float32Array(w) : null; emit('media'); }).catch(() => {});
+}
+
+async function importDialog() {
+  const paths = await api.openMediaDialog();
+  if (paths.length) importPaths(paths);
+}
+
+async function removeMedia(id) {
+  const m = store.media.get(id);
+  const used = store.doc.clips.filter((c) => c.mediaId === id).length;
+  if (used) {
+    const ok = await modal({
+      title: 'Remove from library?',
+      body: `"${m.name}" is used by ${used} clip(s) on the timeline. Removing it also removes those clips. The file on disk is not touched.`,
+      buttons: [{ label: 'Cancel', value: false }, { label: 'Remove', value: true, kind: 'danger' }],
+      dismissValue: false,
+    });
+    if (!ok) return;
+    commit((doc) => { doc.clips = doc.clips.filter((c) => c.mediaId !== id); });
+  }
+  store.media.delete(id);
+  store.mediaOrder = store.mediaOrder.filter((x) => x !== id);
+  emit('media');
+}
+
+// ------------------------------------------------------------------------------------------------
+// Timeline actions
+// ------------------------------------------------------------------------------------------------
+
+async function addToTimeline(mediaId, index = store.doc.clips.length) {
+  const m = store.media.get(mediaId);
+  if (!m || m.status !== 'ready') {
+    toast(m && m.status === 'error' ? `Cannot use "${m.name}": ${m.error}` : 'Still reading this file…', 'warn');
+    return;
+  }
+  if (m.kind === 'image') { addImage(m, index); return; }
+  const ref = store.doc.reference;
+  let reencode = null;
+  if (ref) {
+    const reasons = compareFormats(m.fmt, ref);
+    if (reasons.length) {
+      const can = canReencodeTo(ref, store.info.encoders);
+      const choice = await modal({
+        title: 'This clip cannot be joined losslessly',
+        icon: 'warn',
+        body: [
+          h('div', { class: 'reason' }, `Reason: ${reasons.join(', ')}`),
+          h('div', {}, `"${m.name}" does not match the project format (${ref.width}×${ref.height}, ${fpsLabel(ref.fps)} fps, ${codecLabel(ref.vcodec)} ${ref.profile}, ${ref.pixFmt}). Stream copy can only join clips whose codec, profile, resolution, frame rate, pixel format and audio format are identical.`),
+          h('div', {}, can
+            ? `You can re-encode only this clip to match (${ref.vcodec === 'hevc' ? 'libx265' : 'libx264'} CRF 14, preset slow, ${ref.width}×${ref.height} @ ${fpsLabel(ref.fps)} fps). That part will not be lossless; all other clips stay stream-copied.`
+            : `Re-encoding to ${codecLabel(ref.vcodec)} is not supported by the bundled ffmpeg, so this clip cannot be used in this project.`),
+        ],
+        buttons: [
+          { label: 'Cancel', value: null },
+          { label: 'Re-encode only this clip to match', value: 'compat', kind: 'primary', disabled: !can },
+        ],
+        dismissValue: null,
+      });
+      if (!choice) return;
+      reencode = 'compat';
+    }
+  }
+  const clip = {
+    id: uid('c'),
+    mediaId,
+    in: m.kf && m.kf.times.length ? m.kf.times[0] : 0,
+    out: m.kf ? m.kf.videoEnd : m.probe.duration,
+    muted: false,
+    volume: 1,
+    speed: 1,
+    reencode,
+  };
+  const first = !store.doc.reference;
+  commit((doc) => {
+    if (!doc.reference) doc.reference = { ...m.fmt, source: m.path };
+    doc.clips.splice(clamp(index, 0, doc.clips.length), 0, clip);
+  });
+  store.ui.selected = clip.id;
+  emit('ui');
+  if (first) {
+    toastOnce('format', `Project format set from "${m.name}": ${m.fmt.width}×${m.fmt.height}, ${fpsLabel(m.fmt.fps)} fps, ${codecLabel(m.fmt.vcodec)} ${m.fmt.profile}. Clips that match are joined losslessly.`, 'info', 8000);
+  }
+}
+
+function addImage(m, index) {
+  const fd = projectFrameDur();
+  const clip = { id: uid('c'), mediaId: m.id, kind: 'image', in: 0, out: Math.round(5 / fd) * fd, fit: 'contain' };
+  commit((doc) => { doc.clips.splice(clamp(index, 0, doc.clips.length), 0, clip); });
+  store.ui.selected = clip.id;
+  emit('ui');
+  if (!store.doc.reference) {
+    toast('Add a video too: an image is encoded in the format of the timeline\'s videos, so it can\'t be exported on its own.', 'warn', 8000);
+  } else {
+    toastOnce('image', 'Images become a short video segment encoded in the project format (CRF 14, silent audio). Only that segment is encoded — the videos around it stay stream-copied. Drag its edge to change how long it shows.', 'info', 9000);
+  }
+}
+
+function selectedEntry() {
+  return layout().find((l) => l.clip.id === store.ui.selected) || null;
+}
+
+function splitOverlay(o) {
+  const fd = projectFrameDur();
+  const t = Math.round(player.time / fd) * fd;
+  if (t <= o.start + fd * 0.5 || t >= o.end - fd * 0.5) { toast('Move the playhead inside the selected item to split it.', 'warn'); return; }
+  const b = { ...o, id: uid('o'), start: t };
+  commit((doc) => {
+    const i = doc.overlays.findIndex((x) => x.id === o.id);
+    doc.overlays[i].end = t;
+    doc.overlays.splice(i + 1, 0, b);
+  });
+  store.ui.selected = b.id;
+  emit('ui');
+}
+
+function split() {
+  const ov = selectedOverlay();
+  if (ov) { splitOverlay(ov); return; }
+  const t = player.time;
+  const L = layout();
+  const l = L.find((x) => t > x.start + 1e-6 && t < x.end - 1e-6);
+  if (!l) { toast('Move the playhead over a clip to split it.', 'warn'); return; }
+  const m = l.media;
+  if (!m || m.status !== 'ready') return;
+  const c = l.clip;
+  if (isImageClip(c)) {
+    const fd = projectFrameDur();
+    const cut = c.in + Math.round((t - l.start) / fd) * fd;
+    if (cut <= c.in + fd * 0.5 || cut >= c.out - fd * 0.5) { toast('Nothing to split here.', 'warn'); return; }
+    const a = { ...c, id: uid('c'), out: cut };
+    const b = { ...c, id: uid('c'), in: cut };
+    commit((doc) => { doc.clips.splice(l.index, 1, a, b); });
+    store.ui.selected = b.id;
+    emit('ui');
+    return;
+  }
+  const speed = c.speed || 1;
+  const fd = frameDur(m);
+  const srcT = c.in + (t - l.start) * speed;
+  const reencoded = speed !== 1 || c.reencode === 'compat';
+  let cut;
+  if (store.doc.settings.smartCut || reencoded) {
+    cut = quantizeFrame(m, srcT);
+  } else {
+    if (!m.kf) { toast('Still analyzing keyframes for this file…', 'warn'); return; }
+    cut = nearestKeyframe(m, srcT, c.in, c.out);
+    if (cut == null) {
+      toast('No keyframe inside this clip to split at. Enable "Frame-accurate (smart cut)" to split on any frame.', 'warn', 6000);
+      return;
+    }
+  }
+  if (cut <= c.in + fd * 0.5 || cut >= c.out - fd * 0.5) { toast('Nothing to split here.', 'warn'); return; }
+  const a = { ...c, id: uid('c'), out: cut };
+  const b = { ...c, id: uid('c'), in: cut };
+  commit((doc) => { doc.clips.splice(l.index, 1, a, b); });
+  store.ui.selected = b.id;
+  emit('ui');
+  const at = l.start + (cut - c.in) / speed;
+  if (Math.abs(at - t) > fd / speed / 2) {
+    toast(`Split snapped to the nearest keyframe (${(at - t > 0 ? '+' : '') + (at - t).toFixed(2)} s) to stay lossless.`, 'info');
+    player.seek(at);
+  }
+}
+
+function deleteSelected() {
+  const ov = selectedOverlay();
+  if (ov) { deleteOverlay(ov.id); return; }
+  const l = selectedEntry();
+  if (!l) return;
+  const fd = projectFrameDur();
+  let dropped = 0;
+  commit((doc) => {
+    doc.clips.splice(l.index, 1);
+    // Ripple: text and graphics after the clip move with their footage; the deleted span is cut out of them.
+    doc.overlays = doc.overlays.flatMap((o) => {
+      if (o.end <= l.start + 1e-6) return [o];
+      if (o.start >= l.end - 1e-6) return [{ ...o, start: o.start - l.dur, end: o.end - l.dur }];
+      const start = Math.min(o.start, l.start);
+      const end = o.end > l.end ? o.end - l.dur : l.start;
+      if (end - start < fd * 0.5) { dropped++; return []; }
+      return [{ ...o, start, end }];
+    });
+  });
+  const next = store.doc.clips[l.index] || store.doc.clips[l.index - 1];
+  store.ui.selected = next ? next.id : null;
+  emit('ui');
+  if (dropped) toast(`Also removed ${dropped} text/graphic item(s) that were only on that clip. Undo (Ctrl+Z) brings them back.`, 'info', 5000);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Text & graphics
+// ------------------------------------------------------------------------------------------------
+
+function overlaySlot() {
+  const fd = projectFrameDur();
+  const total = totalDuration();
+  let start = Math.round(player.time / fd) * fd;
+  if (total > 0 && start > total - 1) start = Math.max(0, Math.round((total - 5) / fd) * fd);
+  const dur = total > 0 ? clamp(total - start, Math.min(1, total), 5) : 5;
+  return { start, dur: Math.round(dur / fd) * fd };
+}
+
+function addOverlay(o) {
+  if (!store.doc.clips.length) { toast('Add a video to the timeline first.', 'warn'); return false; }
+  commit((doc) => { doc.overlays.push(o); });
+  store.ui.selected = o.id;
+  emit('ui');
+  if (!isActive(o, player.time)) player.seek(o.start);
+  toastOnce('overlay-cost', 'Text and graphics are burned into the picture: only the frames under them are re-encoded, from the keyframe before to the keyframe after (amber stripes on the timeline). Everything else stays stream-copied.', 'info', 9000);
+  return true;
+}
+
+const addText = (presetId) => {
+  const s = overlaySlot();
+  if (addOverlay(newText(presetId, s.start, s.dur))) { store.ui.focusText = true; emit('ui'); }
+};
+const addShape = (presetId, color) => { const s = overlaySlot(); addOverlay(newShape(presetId, s.start, s.dur, color)); };
+const addMask = (presetId) => { const s = overlaySlot(); addOverlay(newMask(presetId, s.start, s.dur)); };
+
+function deleteOverlay(id) {
+  commit((doc) => { doc.overlays = doc.overlays.filter((o) => o.id !== id); });
+  store.ui.selected = null;
+  emit('ui');
+}
+
+function duplicateOverlay(id) {
+  const o = store.doc.overlays.find((x) => x.id === id);
+  if (!o) return;
+  const copy = { ...o, id: uid('o'), x: o.x + 0.03, y: o.y + 0.03 };
+  commit((doc) => { doc.overlays.splice(doc.overlays.findIndex((x) => x.id === id) + 1, 0, copy); });
+  store.ui.selected = copy.id;
+  emit('ui');
+}
+
+function reorderOverlay(id, dir) {
+  commit((doc) => {
+    const i = doc.overlays.findIndex((x) => x.id === id);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= doc.overlays.length) return;
+    [doc.overlays[i], doc.overlays[j]] = [doc.overlays[j], doc.overlays[i]];
+  });
+}
+
+function nudgeOverlay(o, dx, dy) {
+  const W = (store.doc.reference && store.doc.reference.width) || 1920;
+  const H = (store.doc.reference && store.doc.reference.height) || 1080;
+  commit((doc) => {
+    const x = doc.overlays.find((y) => y.id === o.id);
+    if (x) { x.x += dx / W; x.y += dy / H; }
+  });
+}
+
+function updateImageClip(id, patch) {
+  commit((doc) => { const c = doc.clips.find((x) => x.id === id); if (c) Object.assign(c, patch); });
+}
+
+function updateClip(id, fn) {
+  commit((doc) => { const c = doc.clips.find((x) => x.id === id); if (c) fn(c); });
+}
+
+function toggleMute(id = store.ui.selected) {
+  const c = id && store.doc.clips.find((x) => x.id === id);
+  if (!c || isImageClip(c)) return;
+  updateClip(id, (c) => { c.muted = !c.muted; });
+  toastOnce('mute', 'Muted clips keep their video stream-copied (bit-identical); only a silent audio track is encoded for that clip.');
+}
+
+function setVolume(id, v) {
+  if (!id) return;
+  updateClip(id, (c) => { c.volume = Math.round(v * 100) / 100; if (c.volume > 0) c.muted = false; });
+  toastOnce('volume', 'Volume changes re-encode only this clip\'s audio (AAC 256 kb/s). The video stays stream-copied.');
+}
+
+async function setSpeed(id, s) {
+  const l = layout().find((x) => x.clip.id === id);
+  if (!l || (l.clip.speed || 1) === s) return;
+  if (s !== 1) {
+    const ref = store.doc.reference;
+    const ok = await modal({
+      title: `Change speed to ${s}×?`,
+      icon: 'warn',
+      body: [
+        h('div', { class: 'reason' }, 'This clip will be re-encoded — this part of the export will NOT be lossless.'),
+        h('div', {}, `Speed changes need new frames, so only this clip is re-encoded with ${ref && ref.vcodec === 'hevc' ? 'libx265' : 'libx264'} CRF 14 (preset slow) at the source resolution and frame rate${ref ? ` (${ref.width}×${ref.height} @ ${fpsLabel(ref.fps)} fps)` : ''}. All other clips stay stream-copied.`),
+      ],
+      buttons: [{ label: 'Cancel', value: false }, { label: `Apply ${s}× (re-encode clip)`, value: true, kind: 'primary' }],
+      dismissValue: false,
+    });
+    if (!ok) return;
+  }
+  updateClip(id, (c) => { c.speed = s; });
+}
+
+function setReencode(id, v) {
+  updateClip(id, (c) => { c.reencode = v; });
+}
+
+// ------------------------------------------------------------------------------------------------
+// Projects
+// ------------------------------------------------------------------------------------------------
+
+async function loadProject(text, filePath = null) {
+  let o;
+  try { o = JSON.parse(text); } catch { toast('This is not a valid project file.', 'error'); return; }
+  if (!o || o.app !== 'lossless-studio') { toast('This is not a Lossless Studio project.', 'error'); return; }
+  player.pause();
+  store.media.clear();
+  store.mediaOrder = [];
+  for (const mm of o.media || []) {
+    store.media.set(mm.id, { id: mm.id, path: mm.path, name: basename(mm.path), kind: kindOf(mm.path), status: 'probing', thumbs: [], kf: null, wave: null });
+    store.mediaOrder.push(mm.id);
+  }
+  store.doc.name = o.name || 'Untitled project';
+  store.doc.clips = (o.clips || []).filter((c) => store.media.has(c.mediaId));
+  store.doc.overlays = Array.isArray(o.overlays) ? o.overlays : [];
+  store.doc.reference = o.reference || null;
+  store.doc.settings = { smartCut: false, snap: true, ...(o.settings || {}) };
+  store.ui.selected = null;
+  store.ui.filePath = filePath;
+  clearHistory();
+  $('#projectName').value = store.doc.name;
+  emit('doc');
+  emit('media');
+  await Promise.all(store.mediaOrder.map((id) => analyze(store.media.get(id), false)));
+  timeline.fit();
+}
+
+async function newProject() {
+  if (store.doc.clips.length || store.mediaOrder.length || store.doc.overlays.length) {
+    const ok = await modal({
+      title: 'Start a new project?',
+      body: 'The current project will be closed. Save it first if you want to keep it (the autosave is replaced).',
+      buttons: [{ label: 'Cancel', value: false }, { label: 'New project', value: true, kind: 'primary' }],
+      dismissValue: false,
+    });
+    if (!ok) return;
+  }
+  await loadProject(JSON.stringify({ app: 'lossless-studio', name: 'Untitled project', media: [], clips: [] }));
+}
+
+async function saveProject(saveAs = false) {
+  let p = store.ui.filePath;
+  if (!p || saveAs) p = await api.saveProjectDialog(store.doc.name);
+  if (!p) return;
+  try {
+    await api.writeProject(p, serializeProject());
+    store.ui.filePath = p;
+    toast(`Project saved: ${p}`, 'ok');
+  } catch (e) {
+    toast(`Save failed: ${cleanError(e)}`, 'error');
+  }
+}
+
+async function openProjectDialog() {
+  const r = await api.openProject();
+  if (r) await loadProject(r.json, r.filePath);
+}
+
+const autosave = debounce(async () => {
+  try {
+    await api.autosave(serializeProject());
+    const d = new Date();
+    $('#saveState').textContent = `Autosaved ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  } catch (e) {
+    $('#saveState').textContent = 'Autosave failed';
+  }
+}, 800);
+
+// ------------------------------------------------------------------------------------------------
+// UI sync
+// ------------------------------------------------------------------------------------------------
+
+function segments() {
+  return layout().filter((l) => l.media && l.media.status === 'ready' && l.dur > 0).map((l) => (isImageClip(l.clip)
+    ? {
+      type: 'image', url: l.media.url, start: l.start, end: l.end, in: 0, out: l.dur, speed: 1, gain: 0,
+      fd: projectFrameDur(), fit: l.clip.fit || 'contain',
+    }
+    : {
+      type: 'video',
+      url: l.media.url,
+      start: l.start,
+      end: l.end,
+      in: l.clip.in,
+      out: l.clip.out,
+      speed: l.clip.speed || 1,
+      gain: l.clip.muted ? 0 : (l.clip.volume ?? 1),
+      fd: frameDur(l.media),
+    }));
+}
+
+function syncToolbar() {
+  const anySel = selectedEntry();
+  const ov = selectedOverlay();
+  const sel = anySel && !isImageClip(anySel.clip) ? anySel : null;
+  $('#btnUndo').disabled = !canUndo();
+  $('#btnRedo').disabled = !canRedo();
+  $('#btnDelete').disabled = !anySel && !ov;
+  $('#btnMute').disabled = !sel;
+  $('#btnVolume').disabled = !sel;
+  $('#btnSpeed').disabled = !sel;
+  $('#btnSplit').disabled = !store.doc.clips.length;
+  $('#btnSplit').title = ov ? 'Split the selected text/graphic at the playhead (S)' : 'Split at playhead (S)';
+  $('#btnDelete').title = ov ? 'Delete the selected text/graphic (Del)' : 'Delete clip, closing the gap (Del)';
+  $('#btnMute').classList.toggle('on', !!(sel && sel.clip.muted));
+  $('#btnMute').classList.toggle('toggle', true);
+  $('#btnSnap').classList.toggle('on', store.doc.settings.snap);
+  $('#chkSmartCut').checked = store.doc.settings.smartCut;
+  $('#smartCutWarn').classList.toggle('hidden', !store.doc.settings.smartCut);
+  const total = totalDuration();
+  $('#tcDur').textContent = fmtTime(total);
+  $('#tlInfo').textContent = store.doc.clips.length ? `${store.doc.clips.length} clip${store.doc.clips.length > 1 ? 's' : ''} · ${fmtTime(total)}` : '';
+  const s = projectSummary();
+  const pill = $('#losslessStatus');
+  if (!store.doc.clips.length) { pill.className = 'status-pill ok'; pill.textContent = 'Lossless'; pill.title = 'Exports use ffmpeg stream copy.'; }
+  else if (s.blocked) { pill.className = 'status-pill bad'; pill.textContent = `${s.blocked} clip${s.blocked > 1 ? 's' : ''} not joinable`; pill.title = 'Some clips do not match the project format. Select them for options.'; }
+  else if (s.reencode || s.partial || s.images || s.overlaySeconds > 0) {
+    const parts = [];
+    if (s.reencode + s.partial) parts.push(`${s.reencode + s.partial} clip${s.reencode + s.partial > 1 ? 's' : ''}`);
+    if (s.images) parts.push(`${s.images} image${s.images > 1 ? 's' : ''}`);
+    if (s.overlaySeconds > 0) parts.push(`${s.overlaySeconds.toFixed(1)} s under graphics`);
+    pill.className = 'status-pill warn';
+    pill.textContent = `Partly re-encoded: ${parts.join(', ')}`;
+    pill.title = 'Only the flagged clips, images, cut boundaries and the keyframe-aligned spans under text/graphics are re-encoded; everything else is stream-copied.';
+  }
+  else { pill.className = 'status-pill ok'; pill.textContent = s.audio ? 'Lossless video' : 'Lossless'; pill.title = s.audio ? `Video is 100% stream-copied. Audio is re-encoded in ${s.audio} clip(s).` : 'Video and audio are 100% stream-copied.'; }
+  const ref = store.doc.reference;
+  $('#frame').style.aspectRatio = ref ? `${ref.width} / ${ref.height}` : '16 / 9';
+  if (sel) {
+    $('#volumeRange').value = String(Math.round((sel.clip.volume ?? 1) * 100));
+    $('#volumeVal').textContent = `${Math.round((sel.clip.volume ?? 1) * 100)}%`;
+  }
+}
+
+function renderSpeedPop() {
+  const sel = selectedEntry();
+  const pop = $('#speedPop');
+  pop.replaceChildren(
+    h('div', { class: 'pop-title' }, 'Clip speed'),
+    h('div', { class: 'speed-grid' }, [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 4].map((s) => h('button', {
+      class: sel && (sel.clip.speed || 1) === s ? 'on' : '',
+      onclick: () => { pop.classList.add('hidden'); if (sel) setSpeed(sel.clip.id, s); },
+    }, `${s}×`))),
+    h('div', { class: 'pop-note' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), ' Any speed other than 1× re-encodes this clip (CRF 14, slow). That part is not lossless.'),
+  );
+}
+
+let renderQueued = false;
+function onChange(kind) {
+  if (kind === 'time') return;
+  if (kind === 'doc' || kind === 'doc-live' || kind === 'media') {
+    const wasPlaying = player.setSegments(segments());
+    if (wasPlaying && kind === 'doc') toast('Playback paused after the edit.', 'info', 1500);
+  }
+  if (!renderQueued) {
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      timeline.render();
+      renderLibrary({ onAdd: (id) => addToTimeline(id), onRemove: removeMedia });
+      renderInspector({
+        onMute: toggleMute, onVolume: setVolume, onSpeed: setSpeed, onSetReencode: setReencode,
+        onDeleteOverlay: deleteOverlay, onDuplicateOverlay: duplicateOverlay, onReorderOverlay: reorderOverlay,
+        onImageFit: (id, fit) => updateImageClip(id, { fit }),
+        onImageDuration: (id, d) => updateImageClip(id, { out: (store.doc.clips.find((c) => c.id === id)?.in || 0) + d }),
+      });
+      syncToolbar();
+    });
+  }
+  overlayEditor.render();
+  if (kind === 'doc' || kind === 'media') autosave();
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wiring
+// ------------------------------------------------------------------------------------------------
+
+function setupIcons() {
+  setIcon($('#btnExport'), 'upload', 'Export');
+  setIcon($('#btnImport'), 'plus', 'Import');
+  $('.drop-icon').innerHTML = icon('drop');
+  setIcon($('#btnHome'), 'home');
+  setIcon($('#btnPrevFrame'), 'prevFrame');
+  setIcon($('#btnPlay'), 'play');
+  setIcon($('#btnNextFrame'), 'nextFrame');
+  setIcon($('#btnEnd'), 'end');
+  setIcon($('#btnUndo'), 'undo');
+  setIcon($('#btnRedo'), 'redo');
+  setIcon($('#btnSplit'), 'split', 'Split');
+  setIcon($('#btnDelete'), 'trash', 'Delete');
+  setIcon($('#btnMute'), 'mute', 'Mute');
+  setIcon($('#btnVolume'), 'volume', 'Volume');
+  setIcon($('#btnSpeed'), 'speed', 'Speed');
+  setIcon($('#btnSnap'), 'magnet');
+  setIcon($('#btnZoomOut'), 'zoomOut');
+  setIcon($('#btnZoomIn'), 'zoomIn');
+  setIcon($('#btnFit'), 'fit');
+  $('.overlay-head').innerHTML = icon('text');
+  $('.video-head').innerHTML = icon('film');
+  $('.audio-head').innerHTML = icon('audio');
+  setupLibraryTabs();
+}
+
+function zoomToSlider(pps) {
+  return Math.round((Math.log(pps / MIN_PPS) / Math.log(MAX_PPS / MIN_PPS)) * 1000);
+}
+
+function wire() {
+  $('#btnImport').onclick = importDialog;
+  $('#btnExport').onclick = () => { player.pause(); openExportDialog(); };
+  $('#btnNew').onclick = newProject;
+  $('#btnOpen').onclick = openProjectDialog;
+  $('#btnSave').onclick = () => saveProject(false);
+  $('#projectName').addEventListener('input', (e) => { store.doc.name = e.target.value || 'Untitled project'; autosave(); });
+
+  $('#btnPlay').onclick = () => player.toggle();
+  $('#btnPrevFrame').onclick = () => player.step(-1);
+  $('#btnNextFrame').onclick = () => player.step(1);
+  $('#btnHome').onclick = () => player.seek(0);
+  $('#btnEnd').onclick = () => player.seek(player.duration);
+
+  $('#btnUndo').onclick = () => undo();
+  $('#btnRedo').onclick = () => redo();
+  $('#btnSplit').onclick = split;
+  $('#btnDelete').onclick = deleteSelected;
+  $('#btnMute').onclick = () => toggleMute();
+  $('#btnSnap').onclick = () => { store.doc.settings.snap = !store.doc.settings.snap; emit('ui'); autosave(); };
+  $('#chkSmartCut').onchange = async (e) => {
+    if (e.target.checked) {
+      const ok = await modal({
+        title: 'Enable frame-accurate cuts?',
+        icon: 'warn',
+        body: [
+          h('div', {}, 'Trims and splits will no longer snap to keyframes. At each cut that is not on a keyframe, only the partial GOP between the cut and the nearest keyframe is re-encoded (CRF 14) — typically a fraction of a second. Everything else stays stream-copied.'),
+          h('div', { class: 'reason' }, 'Those boundary frames are not lossless. Clips with such cuts get a "SMART CUT" badge.'),
+        ],
+        buttons: [{ label: 'Cancel', value: false }, { label: 'Enable', value: true, kind: 'primary' }],
+        dismissValue: false,
+      });
+      if (!ok) { e.target.checked = false; return; }
+    }
+    store.doc.settings.smartCut = e.target.checked;
+    emit('ui');
+    autosave();
+  };
+
+  const volPop = $('#volumePop');
+  const speedPop = $('#speedPop');
+  $('#btnVolume').onclick = (e) => { e.stopPropagation(); speedPop.classList.add('hidden'); volPop.classList.toggle('hidden'); };
+  $('#btnSpeed').onclick = (e) => { e.stopPropagation(); volPop.classList.add('hidden'); renderSpeedPop(); speedPop.classList.toggle('hidden'); };
+  volPop.addEventListener('pointerdown', (e) => e.stopPropagation());
+  speedPop.addEventListener('pointerdown', (e) => e.stopPropagation());
+  document.addEventListener('pointerdown', () => { volPop.classList.add('hidden'); speedPop.classList.add('hidden'); });
+  $('#volumeRange').oninput = (e) => { $('#volumeVal').textContent = `${e.target.value}%`; };
+  $('#volumeRange').onchange = (e) => setVolume(store.ui.selected, Number(e.target.value) / 100);
+
+  const zr = $('#zoomRange');
+  zr.oninput = () => {
+    timeline.autoFit = false;
+    timeline.setZoom(MIN_PPS * (MAX_PPS / MIN_PPS) ** (Number(zr.value) / 1000));
+  };
+  $('#btnZoomIn').onclick = () => timeline.zoomBy(1.5);
+  $('#btnZoomOut').onclick = () => timeline.zoomBy(1 / 1.5);
+  $('#btnFit').onclick = () => timeline.fit();
+
+  // File drops anywhere import into the library (and never navigate the window).
+  document.addEventListener('dragover', (e) => { e.preventDefault(); });
+  document.addEventListener('drop', (e) => {
+    e.preventDefault();
+    const files = [...(e.dataTransfer && e.dataTransfer.files) || []];
+    if (files.length) importPaths(files.map((f) => api.pathForFile(f)).filter(Boolean));
+  });
+  const lib = $('#library');
+  lib.addEventListener('dragover', (e) => { if ([...e.dataTransfer.types].includes('Files')) lib.classList.add('dragover'); });
+  lib.addEventListener('dragleave', (e) => { if (!lib.contains(e.relatedTarget)) lib.classList.remove('dragover'); });
+  lib.addEventListener('drop', () => lib.classList.remove('dragover'));
+
+  document.addEventListener('keydown', onKey);
+}
+
+function onKey(e) {
+  const t = e.target;
+  if (t && (t.isContentEditable || (t.tagName === 'INPUT' && t.type !== 'checkbox' && t.type !== 'range') || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+  const k = e.key;
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl) {
+    const lk = k.toLowerCase();
+    if (lk === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+    else if (lk === 'y' || (lk === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
+    else if (lk === 's') { e.preventDefault(); saveProject(e.shiftKey); }
+    else if (lk === 'o') { e.preventDefault(); openProjectDialog(); }
+    else if (lk === 'e') { e.preventDefault(); player.pause(); openExportDialog(); }
+    else if (lk === 'i') { e.preventDefault(); importDialog(); }
+    else if (lk === 'd') { e.preventDefault(); const o = selectedOverlay(); if (o) duplicateOverlay(o.id); }
+    return;
+  }
+  const ov = selectedOverlay();
+  if (ov && e.altKey && k.startsWith('Arrow')) {
+    e.preventDefault();
+    const step = e.shiftKey ? 10 : 1;
+    nudgeOverlay(ov, k === 'ArrowLeft' ? -step : k === 'ArrowRight' ? step : 0, k === 'ArrowUp' ? -step : k === 'ArrowDown' ? step : 0);
+    return;
+  }
+  if (k === ' ') { e.preventDefault(); player.toggle(); }
+  else if (k === 't' || k === 'T') { e.preventDefault(); showTab('text'); addText('plain'); }
+  else if (k === 'ArrowLeft' && e.shiftKey) { e.preventDefault(); player.seek(Math.max(0, player.time - 1)); }
+  else if (k === 'ArrowRight' && e.shiftKey) { e.preventDefault(); player.seek(Math.min(player.duration, player.time + 1)); }
+  else if (k === 'ArrowLeft') { e.preventDefault(); player.step(-1); }
+  else if (k === 'ArrowRight') { e.preventDefault(); player.step(1); }
+  else if (k === 'Home') { e.preventDefault(); player.seek(0); }
+  else if (k === 'End') { e.preventDefault(); player.seek(player.duration); }
+  else if (k === 's' || k === 'S') { e.preventDefault(); split(); }
+  else if (k === 'Delete' || k === 'Backspace') { e.preventDefault(); deleteSelected(); }
+  else if (k === 'm' || k === 'M') { e.preventDefault(); toggleMute(); }
+  else if (k === '+' || k === '=') { timeline.zoomBy(1.5); }
+  else if (k === '-') { timeline.zoomBy(1 / 1.5); }
+  else if (k === 'Escape') { store.ui.selected = null; emit('ui'); }
+}
+
+async function init() {
+  setupIcons();
+  try { store.info = await api.appInfo(); } catch { store.info = { encoders: [] }; }
+  player = new VirtualPlayer($('#frame'));
+  const select = (id) => { if (store.ui.selected !== id) { store.ui.selected = id; emit('ui'); } };
+  overlayEditor = new OverlayEditor($('#frame'), player, {
+    onSelect: select,
+    onEditText: (id) => { select(id); store.ui.focusText = true; emit('ui'); },
+  });
+  renderCatalogs({ onAddText: addText, onAddShape: addShape, onAddMask: addMask });
+  timeline = new Timeline({
+    onSeek: (t) => player.seek(t),
+    onDropMedia: (id, idx) => addToTimeline(id, idx),
+    onDropFiles: async (files, idx) => {
+      const ids = await importPaths(files.map((f) => api.pathForFile(f)).filter(Boolean));
+      for (const [k, id] of ids.entries()) await addToTimeline(id, idx + k);
+    },
+    onSelect: (id) => {
+      select(id);
+      // Selecting a text/graphic on the timeline brings the playhead onto it so it shows in the preview.
+      const o = id && store.doc.overlays.find((x) => x.id === id);
+      if (o && !player.playing && !isActive(o, player.time)) player.seek(o.start);
+    },
+    onZoom: (pps) => { $('#zoomRange').value = String(zoomToSlider(pps)); },
+  });
+  player.on('time', (t) => {
+    store.ui.time = t;
+    $('#tcNow').textContent = fmtTime(t);
+    timeline.setTime(t);
+    if (player.playing) timeline.followPlayhead();
+  });
+  player.on('state', (playing) => setIcon($('#btnPlay'), playing ? 'pause' : 'play'));
+  subscribe(onChange);
+  wire();
+  emit('doc');
+
+  const params = new URLSearchParams(location.search);
+  if (params.get('uitest')) {
+    const { runUiSelftest } = await import('./selftest.js');
+    runUiSelftest({ importPaths, player, addText, addShape, addMask, showTab }, params.get('uitest'), params.get('image'));
+    return;
+  }
+  if (params.get('selftest')) {
+    const { runPreviewSelftest } = await import('./selftest.js');
+    runPreviewSelftest({ importPaths, player }, params.get('selftest'));
+    return;
+  }
+  const saved = await api.loadAutosave();
+  if (saved) {
+    try {
+      const o = JSON.parse(saved);
+      if ((o.clips && o.clips.length) || (o.media && o.media.length)) {
+        await loadProject(saved, null);
+        toast('Restored your last session.', 'ok', 2500);
+      }
+    } catch { /* ignore corrupt autosave */ }
+  }
+}
+
+init();

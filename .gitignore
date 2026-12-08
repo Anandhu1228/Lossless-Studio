@@ -1,0 +1,4 @@
+node_modules/
+dist/
+test-media/
+test-output/
