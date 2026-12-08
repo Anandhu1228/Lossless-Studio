@@ -17,6 +17,11 @@ function run(bin, args, opts = {}) {
   return new Promise((resolve, reject) => {
     if (opts.job && opts.job.cancelled) return reject(new CancelledError());
     const child = spawn(bin, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let timer = null;
+    if (opts.timeoutMs) {
+      timer = setTimeout(() => { try { child.kill(); } catch { /* already gone */ } }, opts.timeoutMs);
+    }
+    const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
     const out = [];
     let err = '';
     let lineBuf = '';
@@ -35,8 +40,9 @@ function run(bin, args, opts = {}) {
       lineBuf = parts.pop();
       for (const p of parts) if (p) opts.onStderrLine(p);
     });
-    child.on('error', reject);
+    child.on('error', (e) => { clearTimer(); reject(e); });
     child.on('close', (code) => {
+      clearTimer();
       if (opts.job) opts.job.child = null;
       if (lineBuf && opts.onStderrLine) opts.onStderrLine(lineBuf);
       if (opts.job && opts.job.cancelled) return reject(new CancelledError());

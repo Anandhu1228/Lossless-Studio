@@ -6,6 +6,7 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const { ffmpegPath } = require('./ffbin');
 const { run, parseTime } = require('./proc');
+const { encodeArgs, vendor, gpuEncoders } = require('./hwenc');
 const cache = require('./cache');
 const media = require('./media');
 
@@ -436,25 +437,43 @@ const X264_PROFILES = {
   'High 10': 'high10', 'High 4:2:2': 'high422', 'High 4:4:4 Predictive': 'high444',
 };
 
-function videoEncodeArgs(rv, ext) {
+function gpuCanMatch(rv) {
+  const pix = String(rv.pixFmt || '').replace('yuvj', 'yuv');
+  if (pix !== 'yuv420p') return false;
+  if (/10|4:2:2|4:4:4|422|444/i.test(rv.profile || '')) return false;
+  return rv.codec === 'h264' || rv.codec === 'hevc';
+}
+
+function videoEncodeArgs(rv, ext, gpu) {
   const a = [];
   // Match the B-frame reorder depth of the source so DTS stay monotonic across joins.
   const delay = rv.hasBFrames || 0;
+  const bf = delay === 0 ? 0 : delay === 1 ? 2 : 3;
+  const hwName = gpu && gpuCanMatch(rv) ? gpu[rv.codec] : null;
   if (rv.codec === 'h264') {
-    a.push('-c:v', 'libx264', '-crf', '14', '-preset', 'slow');
     const prof = X264_PROFILES[rv.profile];
-    if (prof) a.push('-profile:v', prof);
-    const bf = delay === 0 ? 'bframes=0' : delay === 1 ? 'bframes=2:b-pyramid=none' : 'bframes=3:b-pyramid=normal';
-    a.push('-x264-params', bf);
+    const profile = prof && ['baseline', 'main', 'high'].includes(prof) ? prof : 'high';
+    const hw = hwName && encodeArgs('h264', hwName, { profile, bf });
+    if (hw) a.push(...hw);
+    else {
+      a.push('-c:v', 'libx264', '-crf', '14', '-preset', 'slow');
+      if (prof) a.push('-profile:v', prof);
+      const xbf = delay === 0 ? 'bframes=0' : delay === 1 ? 'bframes=2:b-pyramid=none' : 'bframes=3:b-pyramid=normal';
+      a.push('-x264-params', xbf);
+    }
   } else if (rv.codec === 'hevc') {
-    a.push('-c:v', 'libx265', '-crf', '14', '-preset', 'slow');
-    const bf = delay === 0 ? 'bframes=0' : delay === 1 ? 'bframes=2:b-pyramid=0' : 'bframes=4';
-    a.push('-x265-params', `log-level=error:${bf}`);
+    const hw = hwName && encodeArgs('hevc', hwName, { profile: 'main', bf });
+    if (hw) a.push(...hw);
+    else {
+      a.push('-c:v', 'libx265', '-crf', '14', '-preset', 'slow');
+      const xbf = delay === 0 ? 'bframes=0' : delay === 1 ? 'bframes=2:b-pyramid=0' : 'bframes=4';
+      a.push('-x265-params', `log-level=error:${xbf}`);
+    }
     if (rv.tag === 'hvc1' && CONTAINERS[ext].mov) a.push('-tag:v', 'hvc1');
   } else {
     throw new Error(`Re-encoding ${rv.codec} is not supported.`);
   }
-  a.push('-pix_fmt', rv.pixFmt);
+  a.push('-pix_fmt', hwName && String(rv.pixFmt).startsWith('yuvj') ? 'yuv420p' : rv.pixFmt);
   const known = (v) => v && v !== 'unknown';
   if (known(rv.colorRange)) a.push('-color_range', rv.colorRange);
   if (known(rv.colorSpace)) a.push('-colorspace', rv.colorSpace);
@@ -642,7 +661,7 @@ async function renderPiece(part, ctx) {
     if (withAudio) graph.push(...audioGraph(part, refAudio, isImage ? 0 : src.audio.length, isImage ? null : 0, D));
     args.push('-filter_complex', graph.join(';'), '-map', '[v]');
     if (withAudio) refAudio.forEach((_, j) => args.push('-map', `[a${j}]`));
-    args.push(...videoEncodeArgs(rv, ext), '-frames:v', String(part.frames));
+    args.push(...videoEncodeArgs(rv, ext, ctx.gpu), '-frames:v', String(part.frames));
     if (withAudio) args.push(...audioEncodeArgs(refAudio)); else args.push('-an');
   }
   args.push('-f', CONTAINERS[ext].muxer, out);
@@ -830,15 +849,19 @@ async function exportProject(project, outPath, { onProgress = () => {}, job, kee
         overlayFiles[o.id] = f;
       }
     }
+    const needsGpu = pieces.some((p) => p.videoMode === 'encode');
+    const gpu = needsGpu ? await gpuEncoders() : { h264: null, hevc: null };
+    const gpuWho = vendor(gpu[plan.refProbe.video.codec]);
     for (let i = 0; i < pieces.length; i++) {
       const p = pieces[i];
       const w = weight(p);
       const what = p.kind === 'audio' ? (p.muted ? 'Generating silent audio' : 'Re-encoding audio')
         : p.kind === 'speed' ? `Re-encoding speed ${p.speed}×` : WHAT[p.kind] || 'Re-encoding';
-      onProgress({ stage: 'pieces', fraction: doneWeight / totalWeight, detail: `${what} — ${p.label} (${i + 1}/${pieces.length})` });
+      const onGpu = p.videoMode === 'encode' && gpuWho ? ` on ${gpuWho}` : '';
+      onProgress({ stage: 'pieces', fraction: doneWeight / totalWeight, detail: `${what}${onGpu} — ${p.label} (${i + 1}/${pieces.length})` });
       pieceInfo[p.id] = await renderPiece(p, {
-        refProbe: plan.refProbe, ext, tmpDir, job, overlayFiles,
-        onPieceProgress: (f) => onProgress({ stage: 'pieces', fraction: (doneWeight + f * w) / totalWeight, detail: `${what} — ${p.label} (${i + 1}/${pieces.length})` }),
+        refProbe: plan.refProbe, ext, tmpDir, job, overlayFiles, gpu,
+        onPieceProgress: (f) => onProgress({ stage: 'pieces', fraction: (doneWeight + f * w) / totalWeight, detail: `${what}${onGpu} — ${p.label} (${i + 1}/${pieces.length})` }),
       });
       ffLog.push(...pieceInfo[p.id].log);
       doneWeight += w;

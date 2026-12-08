@@ -191,11 +191,16 @@ async function getEncoders() {
 
 ipcMain.handle('app:info', async () => {
   const { stdout } = await run(ffmpegPath, ['-hide_banner', '-version']);
+  const encoders = await getEncoders();
+  const { gpuEncoders, vendor } = require('./src/main/hwenc');
+  const gpu = await gpuEncoders(encoders);
   return {
     version: app.getVersion(),
     electron: process.versions.electron,
     ffmpeg: stdout.toString('utf8').split(/\r?\n/)[0],
-    encoders: await getEncoders(),
+    encoders,
+    gpu,
+    gpuLabel: { h264: vendor(gpu.h264), hevc: vendor(gpu.hevc) },
     videosDir: app.getPath('videos'),
   };
 });

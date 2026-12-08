@@ -1,9 +1,10 @@
 import {
   store, subscribe, emit, commit, undo, redo, canUndo, canRedo, clearHistory, layout, totalDuration, frameDur,
   nearestKeyframe, quantizeFrame, projectSummary, serializeProject, isImageClip, projectFrameDur, selectedOverlay,
-  frameSize, clipCropInfo, globalCropInfo,
+  frameSize, clipCropInfo, globalCropInfo, anyClipCrop, beginGesture, liveUpdate, endGesture, encodeEngine,
 } from './store.js';
 import { $, h, toast, toastOnce, modal, debounce, fmtTime, uid, setIcon, icon, clamp } from './util.js';
+import { evenPx } from '../../shared/crop.mjs';
 import { formatOf, compareFormats, canReencodeTo, codecLabel, fpsLabel } from '../../shared/compat.mjs';
 import { VirtualPlayer } from './player.js';
 import { Timeline, MIN_PPS, MAX_PPS } from './timeline.js';
@@ -132,7 +133,7 @@ async function addToTimeline(mediaId, index = store.doc.clips.length) {
           h('div', { class: 'reason' }, `Reason: ${reasons.join(', ')}`),
           h('div', {}, `"${m.name}" does not match the project format (${ref.width}×${ref.height}, ${fpsLabel(ref.fps)} fps, ${codecLabel(ref.vcodec)} ${ref.profile}, ${ref.pixFmt}). Stream copy can only join clips whose codec, profile, resolution, frame rate, pixel format and audio format are identical.`),
           h('div', {}, can
-            ? `You can re-encode only this clip to match (${ref.vcodec === 'hevc' ? 'libx265' : 'libx264'} CRF 14, preset slow, ${ref.width}×${ref.height} @ ${fpsLabel(ref.fps)} fps). That part will not be lossless; all other clips stay stream-copied.`
+            ? `You can re-encode only this clip to match ${encodeEngine()} (${ref.width}×${ref.height} @ ${fpsLabel(ref.fps)} fps). That part will not be lossless; all other clips stay stream-copied.`
             : `Re-encoding to ${codecLabel(ref.vcodec)} is not supported by the bundled ffmpeg, so this clip cannot be used in this project.`),
         ],
         buttons: [
@@ -335,12 +336,23 @@ function nudgeOverlay(o, dx, dy) {
   });
 }
 
+function applyClipCrop(doc, id, crop) {
+  const c = doc.clips.find((x) => x.id === id);
+  if (!c) return;
+  if (!crop) { c.crop = null; return; }
+  const prev = c.crop || { mode: 'remove', top: 0, bottom: 0, left: 0, right: 0, color: '#000000' };
+  c.crop = { ...prev, ...crop };
+}
+
 function setClipCrop(id, crop) {
-  commit((doc) => { const c = doc.clips.find((x) => x.id === id); if (c) c.crop = crop; });
+  commit((doc) => applyClipCrop(doc, id, crop));
 }
 
 function setGlobalCrop(crop) {
-  commit((doc) => { doc.settings.crop = crop; });
+  commit((doc) => {
+    const prev = doc.settings.crop || { top: 0, bottom: 0, left: 0, right: 0 };
+    doc.settings.crop = { ...prev, ...crop };
+  });
 }
 
 async function extractAudio(clipId) {
@@ -390,18 +402,104 @@ async function extractAudio(clipId) {
   }
 }
 
+function cropEditTarget() {
+  if (!player || player.playing || selectedOverlay()) return null;
+  const ref = store.doc.reference;
+  if (!ref) return null;
+  const { width: W, height: H } = frameSize();
+  const at = layout().find((x) => player.time < x.end - 1e-4) || null;
+  if (at && !isImageClip(at.clip) && at.clip.crop && at.clip.crop.mode) {
+    const src = at.media && at.media.probe && at.media.probe.video;
+    const projectPx = at.clip.crop.mode === 'remove';
+    return {
+      kind: 'clip', id: at.clip.id, crop: at.clip.crop,
+      W: projectPx || !src ? W : src.width,
+      H: projectPx || !src ? H : src.height,
+    };
+  }
+  const g = store.doc.settings.crop;
+  if (!anyClipCrop() && g && (g.top || g.bottom || g.left || g.right)) {
+    return { kind: 'global', crop: g, W, H };
+  }
+  return null;
+}
+
+function layoutCropBox(target) {
+  const box = $('#cropBox');
+  const rect = $('#cropRect');
+  if (!box || !rect) return;
+  if (!target) { box.classList.add('hidden'); return; }
+  const top = target.crop.top || 0;
+  const bottom = target.crop.bottom || 0;
+  const left = target.crop.left || 0;
+  const right = target.crop.right || 0;
+  box.classList.remove('hidden');
+  rect.style.left = `${(left / target.W) * 100}%`;
+  rect.style.top = `${(top / target.H) * 100}%`;
+  rect.style.width = `${((target.W - left - right) / target.W) * 100}%`;
+  rect.style.height = `${((target.H - top - bottom) / target.H) * 100}%`;
+}
+
+function bindCropBox() {
+  const box = $('#cropBox');
+  if (!box) return;
+  box.addEventListener('pointerdown', (e) => {
+    const handle = e.target.closest('.crop-h');
+    if (!handle || !player) return;
+    const target = cropEditTarget();
+    if (!target) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const edge = handle.dataset.edge;
+    const frame = $('#frame').getBoundingClientRect();
+    const sx = target.W / frame.width;
+    const sy = target.H / frame.height;
+    const start = {
+      x: e.clientX, y: e.clientY,
+      top: target.crop.top || 0, bottom: target.crop.bottom || 0,
+      left: target.crop.left || 0, right: target.crop.right || 0,
+    };
+    const evenLimit = (n, hi) => Math.min(evenPx(n), hi - (hi % 2));
+    beginGesture();
+    const move = (ev) => {
+      const dx = (ev.clientX - start.x) * sx;
+      const dy = (ev.clientY - start.y) * sy;
+      const patch = {};
+      if (edge.includes('n')) patch.top = evenLimit(Math.max(0, start.top + dy), target.H - start.bottom - 2);
+      if (edge.includes('s')) patch.bottom = evenLimit(Math.max(0, start.bottom - dy), target.H - start.top - 2);
+      if (edge.includes('w')) patch.left = evenLimit(Math.max(0, start.left + dx), target.W - start.right - 2);
+      if (edge.includes('e')) patch.right = evenLimit(Math.max(0, start.right - dx), target.W - start.left - 2);
+      const apply = target.kind === 'clip'
+        ? (doc) => applyClipCrop(doc, target.id, patch)
+        : (doc) => { doc.settings.crop = { ...(doc.settings.crop || {}), ...patch }; };
+      liveUpdate(apply);
+      syncCropPreview();
+    };
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      endGesture();
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+  });
+}
+
 function syncCropPreview() {
   const frame = $('#frame');
   const view = $('#cropView');
   if (!frame || !view || !player) return;
   const ref = store.doc.reference;
   const { width: W, height: H } = frameSize();
+  const editing = cropEditTarget();
+  layoutCropBox(editing);
   const at = ref ? (layout().find((x) => player.time < x.end - 1e-4) || null) : null;
   const own = at && !isImageClip(at.clip) ? clipCropInfo(at.clip, at.media) : null;
   const crop = ref ? (own || globalCropInfo()) : null;
   // Called on every preview frame. Rewriting styles when nothing changed makes the hidden
   // video drop its decoded frame, so joins stall for about a second.
-  const sig = !crop ? `full:${W}x${H}`
+  const sig = editing ? `edit:${editing.W}x${editing.H}`
+    : !crop ? `full:${W}x${H}`
     : crop.mode === 'remove' ? `rm:${crop.left},${crop.top},${crop.width}x${crop.height}`
     : `${crop.mode}:${crop.left},${crop.top},${crop.right},${crop.bottom},${crop.color}:${W}x${H}`;
   if (syncCropPreview.sig === sig) return;
@@ -409,6 +507,7 @@ function syncCropPreview() {
   view.style.cssText = '';
   frame.classList.remove('crop-fit', 'crop-fill');
   if (!ref) { frame.style.aspectRatio = '16 / 9'; frame.style.background = '#000'; return; }
+  if (editing) { frame.style.aspectRatio = `${editing.W} / ${editing.H}`; frame.style.background = '#000'; return; }
   if (!crop) { frame.style.aspectRatio = `${W} / ${H}`; frame.style.background = '#000'; return; }
   if (crop.mode === 'remove') {
     frame.style.aspectRatio = `${crop.width} / ${crop.height}`;
@@ -463,7 +562,7 @@ async function setSpeed(id, s) {
       icon: 'warn',
       body: [
         h('div', { class: 'reason' }, 'This clip will be re-encoded — this part of the export will NOT be lossless.'),
-        h('div', {}, `Speed changes need new frames, so only this clip is re-encoded with ${ref && ref.vcodec === 'hevc' ? 'libx265' : 'libx264'} CRF 14 (preset slow) at the source resolution and frame rate${ref ? ` (${ref.width}×${ref.height} @ ${fpsLabel(ref.fps)} fps)` : ''}. All other clips stay stream-copied.`),
+        h('div', {}, `Speed changes need new frames, so only this clip is re-encoded ${encodeEngine()} at the source resolution and frame rate${ref ? ` (${ref.width}×${ref.height} @ ${fpsLabel(ref.fps)} fps)` : ''}. All other clips stay stream-copied.`),
       ],
       buttons: [{ label: 'Cancel', value: false }, { label: `Apply ${s}× (re-encode clip)`, value: true, kind: 'primary' }],
       dismissValue: false,
@@ -626,7 +725,7 @@ function renderSpeedPop() {
       class: sel && (sel.clip.speed || 1) === s ? 'on' : '',
       onclick: () => { pop.classList.add('hidden'); if (sel) setSpeed(sel.clip.id, s); },
     }, `${s}×`))),
-    h('div', { class: 'pop-note' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), ' Any speed other than 1× re-encodes this clip (CRF 14, slow). That part is not lossless.'),
+    h('div', { class: 'pop-note' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), ` Any speed other than 1× re-encodes this clip ${encodeEngine()}. That part is not lossless.`),
   );
 }
 
@@ -684,9 +783,9 @@ function setupIcons() {
   setIcon($('#btnZoomOut'), 'zoomOut');
   setIcon($('#btnZoomIn'), 'zoomIn');
   setIcon($('#btnFit'), 'fit');
-  $('.overlay-head').innerHTML = icon('text');
-  $('.video-head').innerHTML = icon('film');
-  $('.audio-head').innerHTML = icon('audio');
+  $('.overlay-head').innerHTML = `${icon('text')}<span>Text</span>`;
+  $('.video-head').innerHTML = `${icon('film')}<span>Video</span>`;
+  $('.audio-head').innerHTML = `${icon('audio')}<span>Audio</span>`;
   setupLibraryTabs();
 }
 
@@ -810,6 +909,7 @@ async function init() {
   setupIcons();
   try { store.info = await api.appInfo(); } catch { store.info = { encoders: [] }; }
   player = new VirtualPlayer($('#cropView'));
+  bindCropBox();
   const select = (id) => { if (store.ui.selected !== id) { store.ui.selected = id; emit('ui'); } };
   overlayEditor = new OverlayEditor($('#cropView'), player, {
     onSelect: select,
@@ -838,7 +938,7 @@ async function init() {
     if (player.playing) timeline.followPlayhead();
     syncCropPreview();
   });
-  player.on('state', (playing) => setIcon($('#btnPlay'), playing ? 'pause' : 'play'));
+  player.on('state', (playing) => { setIcon($('#btnPlay'), playing ? 'pause' : 'play'); syncCropPreview(); });
   subscribe(onChange);
   wire();
   emit('doc');

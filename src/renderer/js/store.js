@@ -99,6 +99,13 @@ export function projectFrameDur() {
   return 1 / ((store.doc.reference && store.doc.reference.fps) || 30);
 }
 
+/** How a re-encode runs on this PC. Lossless stream copy never uses this. */
+export function encodeEngine() {
+  const hevc = store.doc.reference && store.doc.reference.vcodec === 'hevc';
+  const who = store.info && store.info.gpuLabel && store.info.gpuLabel[hevc ? 'hevc' : 'h264'];
+  return who ? `on the ${who} GPU` : `with ${hevc ? 'libx265' : 'libx264'} CRF 14, slow`;
+}
+
 export function frameSize() {
   const r = store.doc.reference;
   return { width: (r && r.width) || 1920, height: (r && r.height) || 1080 };
@@ -228,7 +235,7 @@ export function clipStatus(clip, media = store.media.get(clip.mediaId), ref = st
     if ((clip.speed || 1) !== 1) s.notes.push(`Speed ${clip.speed}× is included in that re-encode.`);
   } else if ((clip.speed || 1) !== 1) {
     s.video = 'encode';
-    s.notes.push(`Speed ${clip.speed}× re-encodes this clip (libx264 CRF 14, slow).`);
+    s.notes.push(`Speed ${clip.speed}× re-encodes this clip ${encodeEngine()}.`);
   } else if (media.kf) {
     const fd = frameDur(media);
     const inOk = isKeyframe(media, clip.in);
