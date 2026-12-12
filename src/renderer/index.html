@@ -35,7 +35,13 @@
       <div class="lib-pane" data-pane="media">
         <div class="panel-head">
           <h2>Your media</h2>
-          <button id="btnImport" class="btn primary small" title="Import videos and images (Ctrl+I)"></button>
+          <div class="lib-actions">
+            <label class="lib-all" title="Tick every file">
+              <input id="chkSelectAll" type="checkbox">
+            </label>
+            <button id="btnRemoveSel" class="btn ghost small" type="button" title="Remove ticked files" disabled>Remove</button>
+            <button id="btnImport" class="btn primary small" title="Import videos and images (Ctrl+I)"></button>
+          </div>
         </div>
         <div id="mediaList" class="media-list"></div>
         <div id="libraryEmpty" class="library-empty">

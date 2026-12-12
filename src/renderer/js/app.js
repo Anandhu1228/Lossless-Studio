@@ -8,7 +8,7 @@ import { evenPx } from '../../shared/crop.mjs';
 import { formatOf, compareFormats, canReencodeTo, codecLabel, fpsLabel } from '../../shared/compat.mjs';
 import { VirtualPlayer } from './player.js';
 import { Timeline, MIN_PPS, MAX_PPS } from './timeline.js';
-import { renderLibrary, libraryReference } from './library.js';
+import { renderLibrary, libraryReference, pickedMedia, setAllPicked } from './library.js';
 import { renderInspector } from './inspector.js';
 import { openExportDialog } from './exportDialog.js';
 import { newText, newShape, newMask, isActive, renderOverlayAssets } from './overlays.js';
@@ -92,20 +92,28 @@ async function importDialog() {
 }
 
 async function removeMedia(id) {
-  const m = store.media.get(id);
-  const used = store.doc.clips.filter((c) => c.mediaId === id).length;
-  if (used) {
+  await removeMediaIds([id]);
+}
+
+async function removeMediaIds(ids) {
+  const list = [...new Set(ids)].filter((id) => store.media.has(id));
+  if (!list.length) return;
+  const used = store.doc.clips.filter((c) => list.includes(c.mediaId));
+  if (used.length) {
+    const one = list.length === 1 ? store.media.get(list[0]) : null;
     const ok = await modal({
       title: 'Remove from library?',
-      body: `"${m.name}" is used by ${used} clip(s) on the timeline. Removing it also removes those clips. The file on disk is not touched.`,
+      body: one
+        ? `"${one.name}" is used by ${used.length} clip(s) on the timeline. Removing it also removes those clips. The file on disk is not touched.`
+        : `${list.length} files are ticked. ${used.length} clip(s) on the timeline use them and will be removed too. Files on disk are not touched.`,
       buttons: [{ label: 'Cancel', value: false }, { label: 'Remove', value: true, kind: 'danger' }],
       dismissValue: false,
     });
     if (!ok) return;
-    commit((doc) => { doc.clips = doc.clips.filter((c) => c.mediaId !== id); });
+    commit((doc) => { doc.clips = doc.clips.filter((c) => !list.includes(c.mediaId)); });
   }
-  store.media.delete(id);
-  store.mediaOrder = store.mediaOrder.filter((x) => x !== id);
+  for (const id of list) store.media.delete(id);
+  store.mediaOrder = store.mediaOrder.filter((x) => !list.includes(x));
   emit('media');
 }
 
@@ -976,6 +984,8 @@ function zoomToSlider(pps) {
 
 function wire() {
   $('#btnImport').onclick = importDialog;
+  $('#chkSelectAll').onchange = (e) => setAllPicked(e.target.checked);
+  $('#btnRemoveSel').onclick = () => removeMediaIds(pickedMedia());
   $('#btnExport').onclick = () => { player.pause(); openExportDialog(); };
   $('#btnNew').onclick = newProject;
   $('#btnOpen').onclick = openProjectDialog;

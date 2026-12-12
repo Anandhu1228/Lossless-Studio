@@ -4,6 +4,8 @@ import { compareFormats, codecLabel, fpsLabel } from '../../shared/compat.mjs';
 import { MEDIA_MIME } from './timeline.js';
 
 const items = new Map();
+const picks = new Set();
+let lastOpts = null;
 
 /** The format new media is compared against: the timeline's, else the first imported clip's. */
 export function libraryReference(exceptId) {
@@ -15,8 +17,11 @@ export function libraryReference(exceptId) {
   return null;
 }
 
-export function renderLibrary({ onAdd, onRemove }) {
+export function renderLibrary(opts) {
+  if (opts) lastOpts = opts;
+  const { onAdd, onRemove } = lastOpts || {};
   const list = $('#mediaList');
+  if (!list) return;
   $('#libraryEmpty').classList.toggle('hidden', store.mediaOrder.length > 0);
   const seen = new Set();
   store.mediaOrder.forEach((id, i) => {
@@ -24,21 +29,58 @@ export function renderLibrary({ onAdd, onRemove }) {
     seen.add(id);
     const ref = libraryReference(id);
     const reasons = m.status === 'ready' && ref && m.kind !== 'image' ? compareFormats(m.fmt, ref.fmt) : [];
-    const key = JSON.stringify([m.status, m.error, !!m.kf, m.thumbs.length, reasons, i, ref && ref.name]);
+    const key = JSON.stringify([m.status, m.error, !!m.kf, m.thumbs.length, reasons, i, ref && ref.name, picks.has(id)]);
     let it = items.get(id);
     if (it && it.key === key) return;
     const el = buildItem(m, reasons, ref, { onAdd, onRemove });
     if (it) it.el.replaceWith(el); else list.append(el);
     items.set(id, { el, key });
   });
-  for (const [id, it] of items) if (!seen.has(id)) { it.el.remove(); items.delete(id); }
+  for (const [id, it] of items) if (!seen.has(id)) { it.el.remove(); items.delete(id); picks.delete(id); }
   // keep DOM order in sync
   store.mediaOrder.forEach((id) => list.append(items.get(id).el));
+  const all = $('#chkSelectAll');
+  const rm = $('#btnRemoveSel');
+  if (all) {
+    all.checked = store.mediaOrder.length > 0 && store.mediaOrder.every((id) => picks.has(id));
+    all.indeterminate = !all.checked && store.mediaOrder.some((id) => picks.has(id));
+  }
+  if (rm) rm.disabled = ![...picks].some((id) => store.media.has(id));
+}
+
+export function pickedMedia() {
+  return [...picks].filter((id) => store.media.has(id));
+}
+
+function togglePick(id, on) {
+  if (on) picks.add(id); else picks.delete(id);
+  renderLibrary();
+}
+
+export function setAllPicked(on) {
+  picks.clear();
+  if (on) store.mediaOrder.forEach((id) => picks.add(id));
+  renderLibrary();
+}
+
+function pickBox(id) {
+  return h('label', {
+    class: 'pick',
+    title: 'Select',
+    onpointerdown: (e) => e.stopPropagation(),
+    onclick: (e) => e.stopPropagation(),
+    ondblclick: (e) => e.stopPropagation(),
+  }, h('input', {
+    type: 'checkbox',
+    checked: picks.has(id),
+    onchange: (e) => togglePick(id, e.target.checked),
+  }));
 }
 
 function buildImageItem(m, { onAdd, onRemove }) {
   const v = m.probe && m.probe.video;
   const thumb = h('div', { class: 'thumb image', style: m.url ? { backgroundImage: `url("${m.url}")` } : {} },
+    pickBox(m.id),
     h('span', { class: 'dur' }, 'IMAGE'),
     h('button', { class: 'add', title: 'Add to the end of the timeline', html: icon('plus'), onclick: (e) => { e.stopPropagation(); onAdd(m.id); } }));
   const meta = h('div', { class: 'meta' }, h('div', { class: 'name', title: m.path }, m.name));
@@ -53,7 +95,10 @@ function buildImageItem(m, { onAdd, onRemove }) {
     class: `media-item${m.status === 'error' ? ' error' : ''}`,
     draggable: m.status === 'ready' ? 'true' : 'false',
     title: m.path,
-    ondragstart: (e) => { e.dataTransfer.setData(MEDIA_MIME, m.id); e.dataTransfer.setData('text/plain', m.id); e.dataTransfer.effectAllowed = 'copy'; },
+    ondragstart: (e) => {
+      if (e.target.closest('.pick')) { e.preventDefault(); return; }
+      e.dataTransfer.setData(MEDIA_MIME, m.id); e.dataTransfer.setData('text/plain', m.id); e.dataTransfer.effectAllowed = 'copy';
+    },
     ondblclick: () => onAdd(m.id),
   }, thumb, meta, h('button', { class: 'remove', title: 'Remove from library', onclick: (e) => { e.stopPropagation(); onRemove(m.id); } }, '×'));
 }
@@ -62,6 +107,7 @@ function buildItem(m, reasons, ref, { onAdd, onRemove }) {
   if (m.kind === 'image') return buildImageItem(m, { onAdd, onRemove });
   const p = m.probe;
   const thumb = h('div', { class: 'thumb', style: m.thumbs.length ? { backgroundImage: `url("${m.thumbs[Math.min(2, m.thumbs.length - 1)].url}")` } : {} },
+    pickBox(m.id),
     p ? h('span', { class: 'dur' }, fmtTime(p.duration, { ms: false })) : null,
     h('button', { class: 'add', title: 'Add to the end of the timeline', html: icon('plus'), onclick: (e) => { e.stopPropagation(); onAdd(m.id); } }));
   const meta = h('div', { class: 'meta' }, h('div', { class: 'name', title: m.path }, m.name));
@@ -88,6 +134,7 @@ function buildItem(m, reasons, ref, { onAdd, onRemove }) {
     draggable: m.status === 'ready' ? 'true' : 'false',
     title: m.path,
     ondragstart: (e) => {
+      if (e.target.closest('.pick')) { e.preventDefault(); return; }
       e.dataTransfer.setData(MEDIA_MIME, m.id);
       e.dataTransfer.setData('text/plain', m.id);
       e.dataTransfer.effectAllowed = 'copy';
