@@ -10,7 +10,7 @@
 <body>
   <header id="topbar">
     <div class="brand">
-      <span class="logo" aria-hidden="true"></span>
+      <span class="logo" aria-hidden="true"><img src="icon.png" alt=""></span>
       <span>Noctur Cut</span>
     </div>
     <input id="projectName" class="project-name" spellcheck="false" value="Untitled project" aria-label="Project name">
@@ -116,6 +116,10 @@
         <input id="chkSmartCut" type="checkbox">
         <span title="Off: cuts land on keyframes and stay a pure copy. On: you can cut any frame. Only the short stretch back to the previous keyframe is re-encoded.">Cut any frame</span>
         <span id="smartCutWarn" class="badge warn hidden">re-encodes cut GOPs</span>
+      </label>
+      <label class="smartcut" title="On: deleting a clip, or dragging its end shorter, pulls every clip on the right back to the left. Off: that space stays blank. Drag a later clip left to close it, or drag a clip's end to bring a cut back.">
+        <input id="chkCloseGap" type="checkbox">
+        <span>Close gaps</span>
       </label>
       <div class="spacer"></div>
       <span id="tlInfo" class="tl-info"></span>

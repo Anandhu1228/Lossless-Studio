@@ -15,7 +15,7 @@ import { overlayExportData } from './overlays.js';
 export const store = {
   media: new Map(),
   mediaOrder: [],
-  doc: { name: 'Untitled project', clips: [], overlays: [], reference: null, settings: { smartCut: false, snap: true } },
+  doc: { name: 'Untitled project', clips: [], overlays: [], reference: null, settings: { smartCut: false, snap: true, closeGap: false } },
   ui: { selected: null, time: 0, filePath: null },
   info: { encoders: [] },
 };
@@ -130,9 +130,8 @@ export function anyClipCrop() {
   return store.doc.clips.some((c) => clipCropInfo(c));
 }
 
-/** Project-wide crop & remove. Off while any clip has its own crop. */
+/** Crop all. A clip with its own crop keeps that crop; every other clip uses this. */
 export function globalCropInfo() {
-  if (anyClipCrop()) return null;
   const c = store.doc.settings.crop || {};
   const mode = c.mode === 'fit' || c.mode === 'fill' ? c.mode : 'remove';
   const n = normalizeCrop({ ...c, mode }, frameSize().width, frameSize().height);
@@ -148,13 +147,48 @@ export function layout() {
   return store.doc.clips.map((clip, index) => {
     const media = store.media.get(clip.mediaId);
     const dur = Math.max(0, (clip.out - clip.in) / (clip.speed || 1));
-    const r = { clip, media, index, start: t, end: t + dur, dur };
+    const gap = Math.max(0, clip.gapBefore || 0);
+    t += gap;
+    const r = { clip, media, index, start: t, end: t + dur, dur, gap };
     t += dur;
     return r;
   });
 }
 
-export const totalDuration = () => layout().reduce((s, l) => s + l.dur, 0);
+export const totalDuration = () => {
+  const L = layout();
+  return L.length ? L[L.length - 1].end : 0;
+};
+
+/**
+ * After a clip's timeline length changes: growing eats the blank after it, then pushes later
+ * clips. Shrinking leaves that blank when Close gaps is off, and pulls later clips left when it is on.
+ */
+export function followGap(doc, clipId, origNextGap, oldDur, newDur) {
+  const i = doc.clips.findIndex((c) => c.id === clipId);
+  if (i < 0) return;
+  const nxt = doc.clips[i + 1];
+  if (!nxt) return;
+  const delta = newDur - oldDur;
+  let gap = Math.max(0, origNextGap || 0);
+  if (delta > 0) gap = Math.max(0, gap - delta);
+  else if (!doc.settings.closeGap) gap -= delta;
+  nxt.gapBefore = Math.max(0, gap);
+}
+
+/** Out-edge lengthens into the blank on the right, then pushes. In-edge lengthens into this clip's own blank. */
+export function applyTrimSpan(doc, clipId, edge, origOwnGap, origNextGap, oldDur, newDur) {
+  const cl = doc.clips.find((c) => c.id === clipId);
+  if (!cl) return;
+  const grown = newDur - oldDur;
+  if (edge !== 'in') { followGap(doc, clipId, origNextGap, oldDur, newDur); return; }
+  const own = Math.max(0, origOwnGap || 0);
+  if (grown >= 0) cl.gapBefore = Math.max(0, own - grown);
+  else if (!doc.settings.closeGap) cl.gapBefore = own - grown;
+  else cl.gapBefore = own;
+  const endDelta = grown - (own - cl.gapBefore);
+  followGap(doc, clipId, origNextGap, 0, endDelta);
+}
 
 export function frameDur(media) {
   return 1 / ((media && media.probe && media.probe.video.fps) || 30);
@@ -273,6 +307,7 @@ export function projectSummary() {
   let audio = 0;
   let blocked = 0;
   let images = 0;
+  let gaps = 0;
   for (const c of store.doc.clips) {
     const s = clipStatus(c);
     if (s.blocked) blocked++;
@@ -280,19 +315,20 @@ export function projectSummary() {
     else if (s.video === 'encode') reencode++;
     else if (s.video === 'partial') partial++;
     if (s.audio === 'encode' && !s.blocked) audio++;
+    if ((c.gapBefore || 0) > 0.02) gaps++;
   }
   const ov = overlayEncodeRanges();
   const overlaySeconds = ov.filter((r) => !r.already).reduce((a, r) => a + (r.end - r.start), 0);
   const g = globalCropInfo();
   if (g && g.mode !== 'remove') {
     for (const c of store.doc.clips) {
-      if (isImageClip(c)) continue;
+      if (isImageClip(c) || clipCropInfo(c)) continue;
       const s = clipStatus(c);
       if (!s.blocked && s.video !== 'encode' && s.video !== 'partial') reencode++;
     }
   }
   return {
-    reencode, partial, audio, blocked, images, overlays: store.doc.overlays.length, overlaySeconds,
+    reencode, partial, audio, blocked, images, gaps, overlays: store.doc.overlays.length, overlaySeconds,
     crop: g ? `${g.width}×${g.height}` : null,
   };
 }
@@ -350,13 +386,13 @@ export function exportProjectData() {
   return {
     name: store.doc.name,
     reference: store.doc.reference,
-    crop: anyClipCrop() ? null : (store.doc.settings.crop || null),
+    crop: store.doc.settings.crop || null,
     clips: store.doc.clips.map((c) => (isImageClip(c)
-      ? { id: c.id, kind: 'image', path: store.media.get(c.mediaId)?.path, in: c.in, out: c.out, fit: c.fit || 'contain' }
+      ? { id: c.id, kind: 'image', path: store.media.get(c.mediaId)?.path, in: c.in, out: c.out, fit: c.fit || 'contain', gapBefore: c.gapBefore || 0 }
       : {
         id: c.id, path: store.media.get(c.mediaId)?.path, in: c.in, out: c.out,
         muted: !!c.muted, volume: c.volume ?? 1, speed: c.speed || 1, reencode: c.reencode || null,
-        crop: c.crop || null,
+        crop: c.crop || null, gapBefore: c.gapBefore || 0,
       })),
     overlays: store.doc.overlays.map((o) => overlayExportData(o, H)),
   };

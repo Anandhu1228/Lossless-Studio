@@ -53,6 +53,8 @@ export class VirtualPlayer {
     frame.append(this.img);
     this.imageSeg = -1;
     this.raf = 0;
+    this.gapRaf = 0;
+    this.gapping = false;
     this.imageCache = new Map();
     this.front = 0;
     this.segs = [];
@@ -89,7 +91,7 @@ export class VirtualPlayer {
 
   // ---- segments -------------------------------------------------------------------------------
   setSegments(segs) {
-    const sig = JSON.stringify(segs.map((s) => [s.type, s.url, s.in, s.out, s.speed, s.gain, s.fit]));
+    const sig = JSON.stringify(segs.map((s) => [s.type, s.url, s.start, s.end, s.in, s.out, s.speed, s.gain, s.fit]));
     if (sig === this.sig) return false;
     this.sig = sig;
     const wasPlaying = this.playing;
@@ -150,10 +152,21 @@ export class VirtualPlayer {
     return clamp(s.in + (t - s.start) * s.speed, s.in, s.out - s.fd * 0.5);
   }
 
+  inGap(t) {
+    const i = this.segAt(t);
+    if (i < 0) return false;
+    return t < this.segs[i].start - 1e-3;
+  }
+
+  setGap(on) { this.frame.classList.toggle('gap-hold', !!on); }
+
   continuous(a, b) {
     const x = this.segs[a];
     const y = this.segs[b];
-    return x && y && x.type !== 'image' && y.type !== 'image' && x.url === y.url && Math.abs(y.in - x.out) < x.fd * 0.5 && x.speed === y.speed;
+    return x && y && x.type !== 'image' && y.type !== 'image' && x.url === y.url
+      && Math.abs(y.in - x.out) < x.fd * 0.5
+      && Math.abs(y.start - x.end) < Math.max(x.fd, 0.04)
+      && x.speed === y.speed;
   }
 
   nextSwapIdx(i) {
@@ -204,8 +217,13 @@ export class VirtualPlayer {
     if (this.isImage(segIdx)) { this.preloadImage(segIdx); return; }
     const b = 1 - this.front;
     const s = this.slots[b];
-    if (s.seg === segIdx && (s.ready || s.loading)) return;
-    this.prepare(b, segIdx, this.segs[segIdx].in);
+    const seg = this.segs[segIdx];
+    const v = this.els[b];
+    // A clip that already played is left further in. Park it on the real first frame again.
+    if (s.seg === segIdx && (s.loading || s.playing)) return;
+    const parked = seg.in + SEEK_EPS;
+    if (s.seg === segIdx && s.ready && !v.seeking && Math.abs(v.currentTime - parked) < Math.max(seg.fd * 1.5, 0.05)) return;
+    this.prepare(b, segIdx, seg.in);
   }
 
   setFront(i) {
@@ -222,6 +240,7 @@ export class VirtualPlayer {
     this.playing = true;
     this.emit('state', true);
     const idx = this.segAt(this.time);
+    if (this.inGap(this.time)) { this.enterGap(idx, this.time); return; }
     if (this.isImage(idx)) {
       this.showImage(idx);
       this.startClock();
@@ -246,15 +265,19 @@ export class VirtualPlayer {
   stopPlayback() {
     this.playing = false;
     this.holding = false;
+    this.gapping = false;
     cancelAnimationFrame(this.raf);
+    cancelAnimationFrame(this.gapRaf);
     this.timers.forEach(clearTimeout);
     this.timers = [];
     this.els.forEach((v, i) => { v.pause(); this.setGain(i, 0, 0.005); this.slots[i].playing = false; this.slots[i].measuring = false; });
+    this.setGap(this.inGap(this.time));
   }
 
   pause() {
     this.resumeAfterSeek = false;
     if (!this.playing) { this.emit('state', false); return; }
+    const holdGap = this.gapping || this.inGap(this.time);
     if (this.imageSeg >= 0) {
       this.stopPlayback();
       // A video started early behind the image goes back to its in-point.
@@ -264,6 +287,12 @@ export class VirtualPlayer {
       return;
     }
     this.stopPlayback();
+    if (holdGap) {
+      this.setGap(true);
+      this.emit('state', false);
+      this.emit('time', this.time);
+      return;
+    }
     const slot = this.slots[this.front];
     const seg = this.segs[slot.seg];
     if (seg) this.time = clamp(seg.start + (this.els[this.front].currentTime - seg.in) / seg.speed, seg.start, seg.end);
@@ -293,6 +322,13 @@ export class VirtualPlayer {
       } else if (resume) this.emit('state', false);
     };
     const idx = this.segAt(t);
+    if (this.inGap(t)) {
+      this.setGap(true);
+      this.hideImage();
+      await finish();
+      return;
+    }
+    this.setGap(false);
     if (this.isImage(idx)) {
       this.showImage(idx);
       this.prepareStandby(idx + 1);
@@ -330,9 +366,11 @@ export class VirtualPlayer {
       const b = 1 - this.front;
       const sb = this.slots[b];
       const nextVideo = next < this.segs.length && !this.isImage(next);
-      if (nextVideo && sb.seg === next && sb.ready && !sb.playing && t >= seg.end - this.latency) this.startBack(b);
+      const gapAhead = next < this.segs.length && this.segs[next].start - seg.end > 0.04;
+      if (nextVideo && !gapAhead && sb.seg === next && sb.ready && !sb.playing && t >= seg.end - this.latency) this.startBack(b);
       if (t >= seg.end - 1e-4) {
         if (next >= this.segs.length) { this.finish(); return; }
+        if (gapAhead) { this.imageSeg = -1; this.enterGap(next); return; }
         if (!nextVideo) {
           this.showImage(next);
           this.prepareStandby(next + 1);
@@ -417,7 +455,7 @@ export class VirtualPlayer {
       }
     }
     const seg = this.segs[slot.seg];
-    if (!seg || this.imageSeg >= 0) return;
+    if (!seg || this.imageSeg >= 0 || this.gapping) return;
     this.emit('frame', { el: i, seg: slot.seg, mediaTime: meta.mediaTime, displayTime: meta.expectedDisplayTime, now });
     if (!this.playing) return;
     this.time = clamp(seg.start + (meta.mediaTime - seg.in) / seg.speed, seg.start, seg.end);
@@ -461,9 +499,14 @@ export class VirtualPlayer {
       return;
     }
 
+    if (this.segs[next].start - seg.end > Math.max(0.04, fd)) {
+      if (atLastFrame) this.enterGap(next);
+      return;
+    }
+
     const b = 1 - i;
     const sb = this.slots[b];
-    if (sb.seg !== next) this.prepareStandby(next);
+    this.prepareStandby(next);
     const endAt = meta.expectedDisplayTime + ((seg.out - m) / seg.speed) * 1000;
     const nowMs = performance.now();
 
@@ -483,6 +526,48 @@ export class VirtualPlayer {
       this.els[i].pause();
       if (!(sb.seg === next && sb.ready) && !this.holding) { this.holding = true; this.holdStart = performance.now(); }
     }
+  }
+
+  enterGap(next, fromTime) {
+    if (this.gapping || !this.playing || !this.segs[next]) return;
+    this.gapping = true;
+    this.timers.forEach(clearTimeout);
+    this.timers = [];
+    const i = this.front;
+    this.els[i].pause();
+    this.slots[i].playing = false;
+    this.setGap(true);
+    this.prepareStandby(next);
+    const prev = this.segs[this.slots[i].seg];
+    const from = fromTime != null ? fromTime : (prev ? prev.end : this.time);
+    const t0 = performance.now();
+    const tick = () => {
+      if (!this.playing || !this.gapping) return;
+      const t = from + (performance.now() - t0) / 1000;
+      const nseg = this.segs[next];
+      if (!nseg) { this.gapping = false; this.setGap(false); return; }
+      const b = 1 - this.front;
+      const sb = this.slots[b];
+      const lead = (nseg.fd || 0.03) * 1000;
+      if (!this.isImage(next) && sb.seg === next && sb.ready && !sb.playing && (nseg.start - t) * 1000 < this.latency * 1000 + lead) {
+        this.startBack(b);
+      }
+      if (t >= nseg.start - 0.02) {
+        this.gapping = false;
+        this.setGap(false);
+        cancelAnimationFrame(this.gapRaf);
+        if (this.isImage(next)) { this.enterImage(next); return; }
+        if (sb.seg === next && sb.ready) {
+          if (!sb.playing) this.startBack(b);
+          this.swap(b);
+        } else this.seek(nseg.start);
+        return;
+      }
+      this.time = t;
+      this.emit('time', this.time);
+      this.gapRaf = requestAnimationFrame(tick);
+    };
+    this.gapRaf = requestAnimationFrame(tick);
   }
 
   startBack(b) {
@@ -528,6 +613,11 @@ export class VirtualPlayer {
   onEnded(i) {
     if (i !== this.front || !this.playing || this.imageSeg >= 0) return;
     const idx = this.slots[i].seg;
+    const next = idx + 1;
+    if (next < this.segs.length && this.segs[idx] && this.segs[next].start - this.segs[idx].end > Math.max(0.04, this.segs[idx].fd || 0.04)) {
+      this.enterGap(next);
+      return;
+    }
     if (idx >= this.segs.length - 1) this.finish();
     else if (this.slots[1 - i].ready && this.slots[1 - i].seg === idx + 1) this.lateSwap();
     else { this.holding = true; this.holdStart = performance.now(); }

@@ -86,6 +86,21 @@ async function buildPlan(project) {
 
   for (let ci = 0; ci < clips.length; ci++) {
     const clip = clips[ci];
+    let placedGap = false;
+    const placeGap = () => {
+      if (placedGap || !ref || !ref.fps || !refProbe) return;
+      const gap = Math.max(0, Number(clip.gapBefore) || 0);
+      if (gap < 0.5 / ref.fps) return;
+      placedGap = true;
+      const frames = Math.max(1, Math.round(gap * ref.fps));
+      const D = frames / ref.fps;
+      parts.push({
+        clipIndex: ci, clipIds: [], label: 'Blank',
+        type: 'piece', kind: 'gap', frames, duration: D,
+        videoMode: 'encode', audioMode: 'encode', muted: true, speed: 1, volume: 0,
+        reason: `Blank on the timeline (${D.toFixed(2)} s) is encoded as black. The clips around it stay as they were.`,
+      });
+    };
     let pr;
     let kf;
     if (clip.kind === 'image') {
@@ -99,6 +114,7 @@ async function buildPlan(project) {
       if (!C.canReencodeTo(ref, null)) { errors.push(`Clip ${ci + 1}: encoding images as ${C.codecLabel(ref.vcodec)} is not supported.`); continue; }
       const frames = Math.max(1, Math.round((clip.out - clip.in) * ref.fps));
       const D = frames / ref.fps;
+      placeGap();
       parts.push({
         clipIndex: ci, clipIds: [clip.id], label: `Clip ${ci + 1} · ${pr.name}`, path: clip.path, srcName: pr.name,
         fd: 1 / ref.fps, speed: 1, volume: 1, muted: true, fit: clip.fit === 'cover' ? 'cover' : 'contain',
@@ -146,6 +162,7 @@ async function buildPlan(project) {
       }
       if (!C.canReencodeTo(ref, null)) { errors.push(`${label}: re-encoding to ${C.codecLabel(ref.vcodec)} is not supported.`); continue; }
       const frames = Math.max(1, Math.round(((outT - inT) / speed) * ref.fps));
+      placeGap();
       parts.push({
         ...base, type: 'piece', kind: 'compat', in: inT, out: outT, frames, duration: frames / ref.fps,
         videoMode: 'encode', audioMode: 'encode',
@@ -156,6 +173,7 @@ async function buildPlan(project) {
 
     if (Math.abs(speed - 1) > 1e-6) {
       const frames = Math.max(1, Math.round(((outT - inT) / speed) * ref.fps));
+      placeGap();
       parts.push({
         ...base, type: 'piece', kind: 'speed', in: inT, out: outT, frames, duration: frames / ref.fps,
         videoMode: 'encode', audioMode: 'encode',
@@ -173,6 +191,7 @@ async function buildPlan(project) {
       const how = fitCrop.mode === 'fill'
         ? 'Crop & fill: the cropped area is scaled to fill the frame. This clip is re-encoded.'
         : `Crop & fit: the cropped area stays at its original size and the border is filled with ${fitCrop.color}. This clip is re-encoded.`;
+      placeGap();
       parts.push({
         ...base, type: 'piece', kind: 'crop', in: inT, out: outT, frames, duration: frames / pr.video.fps,
         inKf: audioCopy ? inK : null, outKf: audioCopy ? (outK || null) : null,
@@ -204,6 +223,7 @@ async function buildPlan(project) {
       }
     }
 
+    placeGap();
     for (const s of segs) {
       if (s.mode === 'copy') {
         const bytes = (s.outK ? s.outK.bytes : kf.totalBytes) - s.inK.bytes;
@@ -585,7 +605,8 @@ async function renderPiece(part, ctx) {
   const rv = refProbe.video;
   const refAudio = refProbe.audio;
   const isImage = part.kind === 'image';
-  const src = isImage ? null : await cache.getProbe(part.path);
+  const isGap = part.kind === 'gap';
+  const src = (isImage || isGap) ? null : await cache.getProbe(part.path);
   const out = path.join(tmpDir, `${part.id}_${part.kind}${ext}`);
   const D = part.duration;
   const common = ['-hide_banner', '-nostdin', '-y', '-v', 'warning', '-stats'];
@@ -611,7 +632,10 @@ async function renderPiece(part, ctx) {
     const rate = rv.fpsStr && !/^0\//.test(rv.fpsStr) ? rv.fpsStr : String(rv.fps);
     const conv = colorConv(rv);
     const vf = [];
-    if (isImage) {
+    if (isGap) {
+      vf.push(`format=${rv.pixFmt}`, 'setsar=1', 'setpts=PTS-STARTPTS');
+      args = [...common, '-f', 'lavfi', '-i', `color=c=black:s=${W}x${H}:r=${rate}:d=${f6(D + 0.5)}`];
+    } else if (isImage) {
       const fit = part.fit === 'cover'
         ? [`scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos:${conv}`, `format=${rv.pixFmt}`, `crop=${W}:${H}`]
         : [`scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=lanczos:${conv}`, `format=${rv.pixFmt}`, `pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=black`];
@@ -669,7 +693,8 @@ async function renderPiece(part, ctx) {
     });
     graph.push(`[${cur}]format=${rv.pixFmt}[v]`);
     const withAudio = part.audioMode === 'encode';
-    if (withAudio) graph.push(...audioGraph(part, refAudio, isImage ? 0 : src.audio.length, isImage ? null : 0, D));
+    const silent = isImage || isGap;
+    if (withAudio) graph.push(...audioGraph(part, refAudio, silent ? 0 : src.audio.length, silent ? null : 0, D));
     args.push('-filter_complex', graph.join(';'), '-map', '[v]');
     if (withAudio) refAudio.forEach((_, j) => args.push('-map', `[a${j}]`));
     args.push(...videoEncodeArgs(rv, ext, ctx.gpu), '-frames:v', String(part.frames));

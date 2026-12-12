@@ -351,7 +351,7 @@ function projectCropCard(actions) {
   const modes = [['none', 'None'], ['remove', 'Remove'], ['fit', 'Fit'], ['fill', 'Fill']];
   const clipOwnsCrop = store.doc.clips.some((c) => !isImageClip(c) && c.crop && c.crop.mode);
   const body = [
-    clipOwnsCrop ? h('div', { class: 'pop-note' }, 'A clip has its own crop, so Crop all is not used yet. Select that clip and set Crop to None.') : null,
+    clipOwnsCrop ? h('div', { class: 'pop-note' }, 'A clip with its own crop keeps that crop. Every other clip uses Crop all, and shows it while that clip plays.') : null,
     h('div', { class: 'seg' }, modes.map(([id, name]) => h('button', {
     class: mode === id ? 'on' : '',
     title: id === 'remove' ? 'Cut the edges off every clip. Same lossless crop as one clip.' : id === 'fit' ? 'Cut the edges on every clip, keep the picture 1:1, fill the border with a colour. Same re-encode as one clip.' : id === 'fill' ? 'Cut the edges on every clip and scale the rest to fill the frame. Same re-encode as one clip.' : 'No crop on the whole timeline',
@@ -361,11 +361,12 @@ function projectCropCard(actions) {
     body.push(cropFields(saved, setEdge));
     body.push(h('div', { class: 'pop-note' }, `Drag the box on the preview, or type even pixels of the project frame (${width}×${height}). This is applied to every clip that does not have its own crop.`));
   }
+  const who = clipOwnsCrop ? 'other clips' : 'every clip';
   if (info && info.mode === 'remove') {
     body.push(h('div', { class: 'row' }, h('span', { class: 'badge ok' }, 'LOSSLESS'), h('span', { class: 'cost' }, `Output ${info.width}×${info.height}`)));
     body.push(h('div', { class: 'pop-note' }, 'Edges are cut off. The kept picture is not scaled, padded, or changed. Frame rate stays.'));
   } else if (info && info.mode === 'fit') {
-    body.push(h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), h('span', { class: 'cost' }, 'every clip')));
+    body.push(h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), h('span', { class: 'cost' }, who)));
     body.push(h('div', { class: 'row' }, h('label', {}, 'Border colour'), h('div', { class: 'swatches' },
       ...SWATCHES.map((col) => h('button', {
         class: `swatch${col === info.color ? ' on' : ''}`, style: { background: col }, title: col,
@@ -375,10 +376,10 @@ function projectCropCard(actions) {
         type: 'color', class: 'swatch-pick', value: info.color, title: 'Custom colour',
         onchange: (e) => actions.onGlobalCrop({ color: e.target.value }),
       }))));
-    body.push(h('div', { class: 'pop-note' }, 'Kept picture stays 1:1 and centred. Every clip is re-encoded the same way as a single Fit crop. Frame size and frame rate stay.'));
+    body.push(h('div', { class: 'pop-note' }, 'Kept picture stays 1:1 and centred. Clips without their own crop are re-encoded the same way as a single Fit crop. Frame size and frame rate stay.'));
   } else if (info && info.mode === 'fill') {
-    body.push(h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), h('span', { class: 'cost' }, 'every clip')));
-    body.push(h('div', { class: 'pop-note' }, 'The box is scaled up to fill the frame. Every clip is re-encoded the same way as a single Fill crop. Frame size and frame rate stay.'));
+    body.push(h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), h('span', { class: 'cost' }, who)));
+    body.push(h('div', { class: 'pop-note' }, 'The box is scaled up to fill the frame. Clips without their own crop are re-encoded the same way as a single Fill crop. Frame size and frame rate stay.'));
   }
   body.push(h('button', {
     class: 'btn small',

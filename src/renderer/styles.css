@@ -43,7 +43,8 @@ svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-widt
   background: var(--bg2); border-bottom: 1px solid var(--line);
 }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; letter-spacing: .2px; }
-.logo { width: 22px; height: 22px; border-radius: 6px; background: #e6e6e6; box-shadow: 0 0 0 1px #ffffff22 inset; }
+.logo { width: 22px; height: 22px; display: inline-flex; }
+.logo img { width: 22px; height: 22px; object-fit: contain; display: block; }
 .project-name {
   margin-left: 14px; background: transparent; border: 1px solid transparent; border-radius: 6px;
   padding: 5px 8px; width: 240px; font-weight: 500;
@@ -205,6 +206,7 @@ svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-widt
 .ov-guide.h { left: 0; right: 0; height: 1px; }
 .frame video.pv.front { z-index: 2; }
 .frame.empty video.pv, .crop-view.empty video.pv { visibility: hidden; }
+.crop-view.gap-hold video.pv, .crop-view.gap-hold img.pv-img { visibility: hidden; }
 .stage-empty {
   position: absolute; inset: 0; display: none; align-items: center; justify-content: center; color: var(--dim); z-index: 3;
 }

@@ -1,7 +1,7 @@
 import {
   store, subscribe, emit, commit, undo, redo, canUndo, canRedo, clearHistory, layout, totalDuration, frameDur,
-  quantizeFrame, nearestKeyframe, projectSummary, serializeProject, isImageClip, projectFrameDur, selectedOverlay,
-  frameSize, clipCropInfo, globalCropInfo, anyClipCrop, beginGesture, liveUpdate, endGesture, encodeEngine,
+  quantizeFrame, nearestKeyframe, projectSummary, serializeProject, isImageClip, projectFrameDur, selectedOverlay, followGap, applyTrimSpan,
+  frameSize, clipCropInfo, globalCropInfo, beginGesture, liveUpdate, endGesture, encodeEngine,
 } from './store.js';
 import { $, h, toast, toastOnce, modal, debounce, fmtTime, uid, setIcon, icon, clamp } from './util.js';
 import { evenPx } from '../../shared/crop.mjs';
@@ -215,7 +215,7 @@ function split() {
     const cut = c.in + Math.round((t - l.start) / fd) * fd;
     if (cut <= c.in + fd * 0.5 || cut >= c.out - fd * 0.5) { toast('Nothing to split here.', 'warn'); return; }
     const a = { ...c, id: uid('c'), out: cut };
-    const b = { ...c, id: uid('c'), in: cut };
+    const b = { ...c, id: uid('c'), in: cut, gapBefore: 0 };
     commit((doc) => { doc.clips.splice(l.index, 1, a, b); });
     store.ui.selected = b.id;
     emit('ui');
@@ -227,7 +227,7 @@ function split() {
   const cut = quantizeFrame(m, srcT);
   if (cut <= c.in + fd * 0.5 || cut >= c.out - fd * 0.5) { toast('Nothing to split here.', 'warn'); return; }
   const a = { ...c, id: uid('c'), out: cut };
-  const b = { ...c, id: uid('c'), in: cut };
+  const b = { ...c, id: uid('c'), in: cut, gapBefore: 0 };
   commit((doc) => { doc.clips.splice(l.index, 1, a, b); });
   store.ui.selected = b.id;
   emit('ui');
@@ -243,9 +243,23 @@ function deleteSelected() {
   const l = selectedEntry();
   if (!l) return;
   const fd = projectFrameDur();
+  const close = !!store.doc.settings.closeGap;
   let dropped = 0;
   commit((doc) => {
+    const removed = doc.clips[l.index];
+    const hold = (removed && removed.gapBefore ? removed.gapBefore : 0) + l.dur;
     doc.clips.splice(l.index, 1);
+    if (!close && doc.clips[l.index]) {
+      doc.clips[l.index].gapBefore = (doc.clips[l.index].gapBefore || 0) + hold;
+    }
+    if (!close) {
+      doc.overlays = doc.overlays.filter((o) => {
+        const inside = o.start >= l.start - 1e-6 && o.end <= l.end + 1e-6;
+        if (inside) dropped++;
+        return !inside;
+      });
+      return;
+    }
     // Ripple: text and graphics after the clip move with their footage; the deleted span is cut out of them.
     doc.overlays = doc.overlays.flatMap((o) => {
       if (o.end <= l.start + 1e-6) return [o];
@@ -388,9 +402,14 @@ function setClipRange(id) {
     if (image) {
       const fd = projectFrameDur();
       if (out - inn < fd) { toast('The end has to be after the start.', 'warn'); return; }
+      const oldDur = c.out - c.in;
+      const origNextGap = (layout()[l.index + 1] && layout()[l.index + 1].clip.gapBefore) || 0;
       commit((doc) => {
         const cl = doc.clips.find((x) => x.id === id);
-        if (cl) { cl.in = inn; cl.out = out; }
+        if (!cl) return;
+        cl.in = inn;
+        cl.out = out;
+        followGap(doc, id, origNextGap, oldDur, out - inn);
       });
       return;
     }
@@ -412,9 +431,22 @@ function setClipRange(id) {
       if (srcEnd - out < fd * 0.5) out = srcEnd;
     }
     if (out - inn < fd) { toast('The end has to be after the start.', 'warn'); return; }
+    const oldDur = (c.out - c.in) / speed;
+    const origNextGap = (layout()[l.index + 1] && layout()[l.index + 1].clip.gapBefore) || 0;
+    const origOwnGap = c.gapBefore || 0;
+    const left = (c.in - inn) / speed;
+    const right = (out - c.out) / speed;
     commit((doc) => {
       const cl = doc.clips.find((x) => x.id === id);
-      if (cl) { cl.in = inn; cl.out = out; }
+      if (!cl) return;
+      cl.in = inn;
+      cl.out = out;
+      const own = Math.max(0, origOwnGap);
+      if (left >= 0) cl.gapBefore = Math.max(0, own - left);
+      else if (!doc.settings.closeGap) cl.gapBefore = own - left;
+      else cl.gapBefore = own;
+      const endFromLeft = left - (own - cl.gapBefore);
+      followGap(doc, id, origNextGap, 0, right + endFromLeft);
     });
     if (moved) toast('The times moved to the nearest keyframes so this stays a stream copy.', 'info', 4000);
   });
@@ -493,9 +525,13 @@ function cropEditTarget() {
   if (!player || player.playing || selectedOverlay()) return null;
   const ref = store.doc.reference;
   if (!ref) return null;
+  // The full frame and white box show only for the clip that was clicked, and only while the
+  // playhead is still on it. Pause and the arrow keys keep the fitted preview.
+  const sel = store.ui.selected;
+  const at = sel ? layout().find((x) => x.clip.id === sel) : null;
+  if (!at || isImageClip(at.clip) || player.time < at.start - 1e-4 || player.time >= at.end - 1e-4) return null;
   const { width: W, height: H } = frameSize();
-  const at = layout().find((x) => player.time < x.end - 1e-4) || null;
-  if (at && !isImageClip(at.clip) && at.clip.crop && at.clip.crop.mode) {
+  if (at.clip.crop && at.clip.crop.mode) {
     const src = at.media && at.media.probe && at.media.probe.video;
     const projectPx = at.clip.crop.mode === 'remove';
     return {
@@ -506,7 +542,7 @@ function cropEditTarget() {
   }
   const g = store.doc.settings.crop;
   const gMode = g && (g.mode === 'fit' || g.mode === 'fill' || g.mode === 'remove' || (!g.mode && (g.top || g.bottom || g.left || g.right)));
-  if (!anyClipCrop() && gMode) {
+  if (gMode) {
     return { kind: 'global', crop: { mode: g.mode || 'remove', color: '#000000', ...g }, W, H };
   }
   return null;
@@ -726,7 +762,7 @@ async function loadProject(text, filePath = null) {
   store.doc.clips = (o.clips || []).filter((c) => store.media.has(c.mediaId));
   store.doc.overlays = Array.isArray(o.overlays) ? o.overlays : [];
   store.doc.reference = o.reference || null;
-  store.doc.settings = { smartCut: false, snap: true, ...(o.settings || {}) };
+  store.doc.settings = { smartCut: false, snap: true, closeGap: false, ...(o.settings || {}) };
   store.ui.selected = null;
   store.ui.filePath = filePath;
   clearHistory();
@@ -824,6 +860,7 @@ function syncToolbar() {
   $('#btnNextFrame').title = `Forward ${skip} seconds`;
   $('#chkSmartCut').checked = store.doc.settings.smartCut;
   $('#smartCutWarn').classList.toggle('hidden', !store.doc.settings.smartCut);
+  $('#chkCloseGap').checked = !!store.doc.settings.closeGap;
   const total = totalDuration();
   $('#tcDur').textContent = fmtTime(total);
   $('#tlInfo').textContent = store.doc.clips.length ? `${store.doc.clips.length} clip${store.doc.clips.length > 1 ? 's' : ''} · ${fmtTime(total)}` : '';
@@ -831,15 +868,16 @@ function syncToolbar() {
   const pill = $('#losslessStatus');
   if (!store.doc.clips.length) { pill.className = 'status-pill ok'; pill.textContent = 'Lossless'; pill.title = 'Exports use ffmpeg stream copy.'; }
   else if (s.blocked) { pill.className = 'status-pill bad'; pill.textContent = `${s.blocked} clip${s.blocked > 1 ? 's' : ''} not joinable`; pill.title = 'Some clips do not match the project format. Select them for options.'; }
-  else if (s.crop && !s.reencode && !s.partial && !s.images && !(s.overlaySeconds > 0)) {
+  else if (s.crop && !s.reencode && !s.partial && !s.images && !s.gaps && !(s.overlaySeconds > 0)) {
     pill.className = 'status-pill ok';
     pill.textContent = `Lossless · crop ${s.crop}`;
     pill.title = 'Crop all removes the edges when you export. The frames are still stream-copied.';
   }
-  else if (s.reencode || s.partial || s.images || s.overlaySeconds > 0) {
+  else if (s.reencode || s.partial || s.images || s.gaps || s.overlaySeconds > 0) {
     const parts = [];
     if (s.reencode + s.partial) parts.push(`${s.reencode + s.partial} clip${s.reencode + s.partial > 1 ? 's' : ''}`);
     if (s.images) parts.push(`${s.images} image${s.images > 1 ? 's' : ''}`);
+    if (s.gaps) parts.push(`${s.gaps} blank${s.gaps > 1 ? 's' : ''}`);
     if (s.overlaySeconds > 0) parts.push(`${s.overlaySeconds.toFixed(1)} s under graphics`);
     pill.className = 'status-pill warn';
     pill.textContent = `Partly re-encoded: ${parts.join(', ')}`;
@@ -987,6 +1025,11 @@ function wire() {
       if (!ok) { e.target.checked = false; return; }
     }
     store.doc.settings.smartCut = e.target.checked;
+    emit('ui');
+    autosave();
+  };
+  $('#chkCloseGap').onchange = (e) => {
+    store.doc.settings.closeGap = e.target.checked;
     emit('ui');
     autosave();
   };

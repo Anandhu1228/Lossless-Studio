@@ -1,6 +1,6 @@
 # Lossless Studio
 
-A local Windows desktop video editor with a Clipchamp-style UI whose export is **ffmpeg stream copy** by default:
+A local Windows desktop video editor whose export is **ffmpeg stream copy** by default:
 no bitrate, frame-rate or resolution change, no dropped frames, originals never touched, no network access.
 
 Electron 45 · plain HTML/CSS/JS (ES modules, no bundler) · bundled `ffmpeg-static` + `ffprobe-static`.

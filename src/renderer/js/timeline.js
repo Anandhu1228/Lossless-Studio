@@ -1,5 +1,5 @@
 import {
-  store, layout, beginGesture, liveUpdate, endGesture, commit, frameDur, nearestKeyframe, quantizeFrame,
+  store, layout, beginGesture, liveUpdate, endGesture, commit, frameDur, quantizeFrame, followGap, applyTrimSpan,
   clipStatus, isKeyframe, isSourceEnd, totalDuration, isImageClip, projectFrameDur, overlayEncodeRanges,
 } from './store.js';
 import { $, clamp, h, fmtTime, fmtPrecise, toast, icon } from './util.js';
@@ -636,11 +636,14 @@ export class Timeline {
     const c = l.clip;
     const fd = projectFrameDur();
     const orig = { in: c.in, out: c.out, start: l.start };
+    const oldDur = orig.out - orig.in;
+    const nxt = this.L[l.index + 1];
+    const origNextGap = nxt ? (nxt.clip.gapBefore || 0) : 0;
     const x0 = e.clientX;
     beginGesture();
     const move = (ev) => {
       const dt = (ev.clientX - x0) / this.pps;
-      let dur = (orig.out - orig.in) + (edge === 'out' ? dt : -dt);
+      let dur = oldDur + (edge === 'out' ? dt : -dt);
       if (edge === 'out') {
         const sn = this.snapTime(orig.start + dur, { exclude: c.id, playhead: true });
         if (sn.snapped) dur = sn.t - orig.start;
@@ -649,7 +652,9 @@ export class Timeline {
       dur = clamp(Math.round(dur / fd) * fd, fd, 3600);
       liveUpdate((doc) => {
         const cl = doc.clips.find((x) => x.id === c.id);
-        if (cl) cl.out = cl.in + dur;
+        if (!cl) return;
+        cl.out = cl.in + dur;
+        followGap(doc, c.id, origNextGap, oldDur, dur);
       });
       this.showTip(orig.start + (edge === 'out' ? dur : 0), `Image duration ${fmtPrecise(dur)}`);
     };
@@ -665,13 +670,13 @@ export class Timeline {
     const c = l.clip;
     const speed = c.speed || 1;
     const fd = frameDur(m);
-    const smart = store.doc.settings.smartCut;
-    const reencoded = speed !== 1 || c.reencode === 'compat';
-    const kfMode = !smart && !reencoded;
-    if (kfMode && !m.kf) { toast('Still analyzing keyframes for this file…', 'warn'); return; }
     const srcStart = m.kf ? m.kf.videoStart : 0;
     const srcEnd = m.kf ? m.kf.videoEnd : m.probe.duration;
     const orig = { in: c.in, out: c.out, start: l.start };
+    const oldDur = (orig.out - orig.in) / speed;
+    const nxt = this.L[l.index + 1];
+    const origNextGap = nxt ? (nxt.clip.gapBefore || 0) : 0;
+    const origOwnGap = c.gapBefore || 0;
     const x0 = e.clientX;
     beginGesture();
     const move = (ev) => {
@@ -686,17 +691,17 @@ export class Timeline {
           snappedToPlayhead = true;
         }
         raw = clamp(raw, orig.in + fd, srcEnd);
-        v = kfMode ? nearestKeyframe(m, raw, orig.in, Infinity, true) : clamp(quantizeFrame(m, raw), orig.in + fd, srcEnd);
-        if (v == null) v = orig.out;
-        if (!kfMode && srcEnd - v < fd * 0.5) v = srcEnd;
+        v = clamp(quantizeFrame(m, raw), orig.in + fd, srcEnd);
+        if (srcEnd - v < fd * 0.5) v = srcEnd;
       } else {
         const raw = clamp(orig.in + dt, srcStart, orig.out - fd);
-        v = kfMode ? nearestKeyframe(m, raw, -Infinity, orig.out) : clamp(quantizeFrame(m, raw), srcStart, orig.out - fd);
-        if (v == null) v = orig.in;
+        v = clamp(quantizeFrame(m, raw), srcStart, orig.out - fd);
       }
       liveUpdate((doc) => {
         const cl = doc.clips.find((x) => x.id === id);
-        if (cl) cl[edge] = v;
+        if (!cl) return;
+        cl[edge] = v;
+        applyTrimSpan(doc, id, edge, origOwnGap, origNextGap, oldDur, (cl.out - cl.in) / (cl.speed || 1));
       });
       const kind = edge === 'out' && isSourceEnd(m, v) ? 'end of file' : isKeyframe(m, v) ? 'keyframe' : 'frame — smart cut';
       const tPos = edge === 'out' ? orig.start + (v - orig.in) / speed : orig.start;
@@ -734,6 +739,7 @@ export class Timeline {
     const x0 = e.clientX;
     const y0 = e.clientY;
     const origTrack = this.L[from].clip.track || 0;
+    const origGap = this.L[from].clip.gapBefore || 0;
     let track = origTrack;
     let ghost = null;
     let idx = from;
@@ -759,7 +765,7 @@ export class Timeline {
       if (ev.clientX > r.right - 30) this.scroll.scrollLeft += 12;
       if (ev.clientX < r.left + 30) this.scroll.scrollLeft -= 12;
     };
-    const up = () => {
+    const up = (ev) => {
       if (!ghost) return;
       ghost.remove();
       pair.v.classList.remove('dragging');
@@ -772,6 +778,14 @@ export class Timeline {
           c.track = track;
           doc.clips.splice(to, 0, c);
         });
+      } else if (ev && Number.isFinite(ev.clientX)) {
+        const dt = (ev.clientX - x0) / this.pps;
+        if (Math.abs(dt) > 0.02) {
+          commit((doc) => {
+            const c = doc.clips.find((x) => x.id === id);
+            if (c) c.gapBefore = Math.max(0, origGap + dt);
+          });
+        }
       }
     };
     this.capture(e, move, up);

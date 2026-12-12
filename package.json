@@ -2,7 +2,7 @@
   "name": "lossless-studio",
   "productName": "Noctur Cut",
   "version": "1.0.0",
-  "description": "Local, lossless (stream-copy) desktop video editor with a Clipchamp-style UI.",
+  "description": "Local, lossless (stream-copy) desktop video editor.",
   "main": "main.js",
   "author": "Local",
   "license": "MIT",
