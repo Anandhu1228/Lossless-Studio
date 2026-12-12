@@ -38,6 +38,7 @@ export class VirtualPlayer {
       const v = document.createElement('video');
       v.className = 'pv';
       v.preload = 'auto';
+      v.muted = false;
       v.playsInline = true;
       v.disablePictureInPicture = true;
       v.disableRemotePlayback = true;
@@ -66,7 +67,6 @@ export class VirtualPlayer {
     this.seekToken = 0;
     this.stats = { swaps: 0, lateSwaps: 0, maxHoldMs: 0, latencyMs: [] };
     this.handlers = { time: new Set(), state: new Set(), frame: new Set(), swap: new Set(), shown: new Set() };
-    this.audio = null;
     this.els.forEach((v, i) => {
       const cb = (now, meta) => { v.requestVideoFrameCallback(cb); this.onVideoFrame(i, now, meta); };
       v.requestVideoFrameCallback(cb);
@@ -79,33 +79,12 @@ export class VirtualPlayer {
   on(type, fn) { this.handlers[type].add(fn); return () => this.handlers[type].delete(fn); }
   emit(type, data) { for (const fn of this.handlers[type]) fn(data); }
 
-  // ---- audio (Web Audio gain so volumes above 100% can be previewed) --------------------------
-  ensureAudio() {
-    if (this.audio) { if (this.audio.ctx.state === 'suspended') this.audio.ctx.resume(); return; }
-    try {
-      const ctx = new AudioContext({ latencyHint: 'interactive' });
-      const gains = this.els.map((v) => {
-        const src = ctx.createMediaElementSource(v);
-        const g = ctx.createGain();
-        g.gain.value = 0;
-        src.connect(g).connect(ctx.destination);
-        return g;
-      });
-      this.audio = { ctx, gains };
-    } catch (e) {
-      console.warn('Web Audio unavailable, falling back to element volume', e);
-      this.audio = null;
-    }
-  }
-
-  setGain(i, value, ramp = 0.004) {
-    if (this.audio) {
-      const g = this.audio.gains[i].gain;
-      g.cancelScheduledValues(this.audio.ctx.currentTime);
-      g.setTargetAtTime(value, this.audio.ctx.currentTime, ramp);
-    } else {
-      this.els[i].volume = clamp(value, 0, 1);
-    }
+  // The media element plays its own audio. Routing it through Web Audio kept the
+  // picture and dropped the sound on this machine. Preview volume stops at 100%.
+  setGain(i, value) {
+    const v = this.els[i];
+    v.muted = false;
+    v.volume = clamp(value, 0, 1);
   }
 
   // ---- segments -------------------------------------------------------------------------------
@@ -239,7 +218,6 @@ export class VirtualPlayer {
   // ---- transport ------------------------------------------------------------------------------
   async play() {
     if (!this.segs.length || this.playing) return;
-    this.ensureAudio();
     if (this.time >= this.duration - 1e-3) await this.seek(0);
     this.playing = true;
     this.emit('state', true);
@@ -275,7 +253,8 @@ export class VirtualPlayer {
   }
 
   pause() {
-    if (!this.playing) return;
+    this.resumeAfterSeek = false;
+    if (!this.playing) { this.emit('state', false); return; }
     if (this.imageSeg >= 0) {
       this.stopPlayback();
       // A video started early behind the image goes back to its in-point.
@@ -302,25 +281,39 @@ export class VirtualPlayer {
     this.time = t;
     this.emit('time', t);
     if (!this.segs.length) return;
-    const resume = this.playing;
-    if (resume) this.stopPlayback();
+    const resume = this.playing || !!this.resumeAfterSeek;
+    this.resumeAfterSeek = resume;
+    if (this.playing) this.stopPlayback();
     const token = ++this.seekToken;
+    const finish = async () => {
+      if (token !== this.seekToken) return;
+      if (this.resumeAfterSeek) {
+        this.resumeAfterSeek = false;
+        await this.play();
+      } else if (resume) this.emit('state', false);
+    };
     const idx = this.segAt(t);
     if (this.isImage(idx)) {
       this.showImage(idx);
       this.prepareStandby(idx + 1);
-      if (resume) this.play();
+      await finish();
       return;
     }
     const st = this.srcTimeAt(idx, t);
     let i = this.front;
     if (this.slots[i].seg !== idx && this.slots[1 - i].seg === idx && this.slots[1 - i].ready) i = 1 - i;
     const ok = await this.prepare(i, idx, st);
-    if (!ok || token !== this.seekToken) return;
+    if (!ok || token !== this.seekToken) {
+      if (token === this.seekToken) {
+        this.resumeAfterSeek = false;
+        this.emit('state', false);
+      }
+      return;
+    }
     this.setFront(i);
     this.hideImage();
     this.prepareStandby(this.nextSwapIdx(idx));
-    if (resume) this.play();
+    await finish();
   }
 
   // ---- image segments -------------------------------------------------------------------------
@@ -384,7 +377,6 @@ export class VirtualPlayer {
 
   /** Steps one source frame (in timeline time) forward/back. */
   step(dir) {
-    if (this.playing) this.pause();
     if (!this.segs.length) return;
     let idx = this.segAt(this.time);
     let seg = this.segs[idx];

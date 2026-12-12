@@ -9,6 +9,7 @@ const QP = '14';
 const ORDER = {
   h264: ['h264_nvenc', 'h264_amf', 'h264_qsv'],
   hevc: ['hevc_nvenc', 'hevc_amf', 'hevc_qsv'],
+  av1: ['av1_nvenc', 'av1_amf', 'av1_qsv'],
 };
 
 /** Flags for one hardware encoder. null when this build has no such encoder name. */
@@ -34,6 +35,15 @@ function encodeArgs(codec, name, { profile, bf }) {
   }
   if (codec === 'hevc' && name === 'hevc_qsv') {
     return ['-c:v', 'hevc_qsv', '-preset', 'veryslow', '-global_quality', QP, '-profile:v', 'main', '-bf', b];
+  }
+  if (codec === 'av1' && name === 'av1_nvenc') {
+    return ['-c:v', 'av1_nvenc', '-preset', 'p7', '-tune', 'hq', '-rc', 'constqp', '-qp', QP, '-bf', b];
+  }
+  if (codec === 'av1' && name === 'av1_amf') {
+    return ['-c:v', 'av1_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', QP, '-qp_p', QP];
+  }
+  if (codec === 'av1' && name === 'av1_qsv') {
+    return ['-c:v', 'av1_qsv', '-preset', 'veryslow', '-global_quality', QP];
   }
   return null;
 }
@@ -67,8 +77,8 @@ async function gpuEncoders(compiled) {
   if (cached) return cached;
   if (pending) return pending;
   pending = (async () => {
-    const out = { h264: null, hevc: null };
-    for (const codec of ['h264', 'hevc']) {
+    const out = { h264: null, hevc: null, av1: null };
+    for (const codec of ['h264', 'hevc', 'av1']) {
       for (const name of ORDER[codec]) {
         if (compiled && compiled.length && !compiled.includes(name)) continue;
         if (await probe(codec, name)) { out[codec] = name; break; }

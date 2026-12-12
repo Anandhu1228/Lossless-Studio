@@ -1,6 +1,6 @@
 import {
   store, subscribe, emit, commit, undo, redo, canUndo, canRedo, clearHistory, layout, totalDuration, frameDur,
-  nearestKeyframe, quantizeFrame, projectSummary, serializeProject, isImageClip, projectFrameDur, selectedOverlay,
+  quantizeFrame, nearestKeyframe, projectSummary, serializeProject, isImageClip, projectFrameDur, selectedOverlay,
   frameSize, clipCropInfo, globalCropInfo, anyClipCrop, beginGesture, liveUpdate, endGesture, encodeEngine,
 } from './store.js';
 import { $, h, toast, toastOnce, modal, debounce, fmtTime, uid, setIcon, icon, clamp } from './util.js';
@@ -113,7 +113,7 @@ async function removeMedia(id) {
 // Timeline actions
 // ------------------------------------------------------------------------------------------------
 
-async function addToTimeline(mediaId, index = store.doc.clips.length) {
+async function addToTimeline(mediaId, index = store.doc.clips.length, track = 0) {
   const m = store.media.get(mediaId);
   if (!m || m.status !== 'ready') {
     toast(m && m.status === 'error' ? `Cannot use "${m.name}": ${m.error}` : 'Still reading this file…', 'warn');
@@ -155,6 +155,7 @@ async function addToTimeline(mediaId, index = store.doc.clips.length) {
     volume: 1,
     speed: 1,
     reencode,
+    track: Math.max(0, Math.min(3, track || 0)),
   };
   const first = !store.doc.reference;
   commit((doc) => {
@@ -223,28 +224,16 @@ function split() {
   const speed = c.speed || 1;
   const fd = frameDur(m);
   const srcT = c.in + (t - l.start) * speed;
-  const reencoded = speed !== 1 || c.reencode === 'compat';
-  let cut;
-  if (store.doc.settings.smartCut || reencoded) {
-    cut = quantizeFrame(m, srcT);
-  } else {
-    if (!m.kf) { toast('Still analyzing keyframes for this file…', 'warn'); return; }
-    cut = nearestKeyframe(m, srcT, c.in, c.out);
-    if (cut == null) {
-      toast('No keyframe inside this clip to split at. Enable "Frame-accurate (smart cut)" to split on any frame.', 'warn', 6000);
-      return;
-    }
-  }
+  const cut = quantizeFrame(m, srcT);
   if (cut <= c.in + fd * 0.5 || cut >= c.out - fd * 0.5) { toast('Nothing to split here.', 'warn'); return; }
   const a = { ...c, id: uid('c'), out: cut };
   const b = { ...c, id: uid('c'), in: cut };
   commit((doc) => { doc.clips.splice(l.index, 1, a, b); });
   store.ui.selected = b.id;
   emit('ui');
-  const at = l.start + (cut - c.in) / speed;
-  if (Math.abs(at - t) > fd / speed / 2) {
-    toast(`Split snapped to the nearest keyframe (${(at - t > 0 ? '+' : '') + (at - t).toFixed(2)} s) to stay lossless.`, 'info');
-    player.seek(at);
+  const onKf = m.kf && m.kf.times && m.kf.times.some((k) => Math.abs(k - cut) <= fd * 0.5);
+  if (speed === 1 && c.reencode !== 'compat' && !onKf) {
+    toast('Split at the playhead. Only the short stretch to the next keyframe is re-encoded; the rest of the clip stays a stream copy.', 'info', 5000);
   }
 }
 
@@ -336,12 +325,99 @@ function nudgeOverlay(o, dx, dy) {
   });
 }
 
+function cropEdges(crop) {
+  return {
+    top: (crop && crop.top) || 0,
+    bottom: (crop && crop.bottom) || 0,
+    left: (crop && crop.left) || 0,
+    right: (crop && crop.right) || 0,
+    color: (crop && crop.color) || '#000000',
+  };
+}
+
 function applyClipCrop(doc, id, crop) {
   const c = doc.clips.find((x) => x.id === id);
   if (!c) return;
+  if (!c.cropMemory) c.cropMemory = {};
+  if (c.crop && c.crop.mode) c.cropMemory[c.crop.mode] = cropEdges(c.crop);
   if (!crop) { c.crop = null; return; }
-  const prev = c.crop || { mode: 'remove', top: 0, bottom: 0, left: 0, right: 0, color: '#000000' };
-  c.crop = { ...prev, ...crop };
+  const mode = crop.mode || (c.crop && c.crop.mode) || 'remove';
+  const switching = !c.crop || c.crop.mode !== mode;
+  const base = switching
+    ? { mode, top: 0, bottom: 0, left: 0, right: 0, color: '#000000', ...(c.cropMemory[mode] || {}) }
+    : { ...c.crop, mode };
+  c.crop = { ...base, ...crop, mode };
+  c.cropMemory[mode] = cropEdges(c.crop);
+}
+
+function skipSeconds() {
+  const n = Math.round(Number(store.doc.settings.skip));
+  return clamp(Number.isFinite(n) ? n : 5, 1, 20);
+}
+
+function setClipRange(id) {
+  const l = layout().find((x) => x.clip.id === id);
+  if (!l) return;
+  const c = l.clip;
+  const m = l.media;
+  const image = isImageClip(c);
+  if (!image && (!m || m.status !== 'ready')) { toast('This file is not ready yet.', 'warn'); return; }
+  const srcStart = !image && m && m.kf ? m.kf.videoStart : 0;
+  const srcEnd = image ? Math.max(c.out, 3600) : (m && m.kf ? m.kf.videoEnd : (m && m.probe ? m.probe.duration : c.out));
+  const startIn = h('input', { type: 'number', class: 'insp-num', min: '0', step: '0.01', value: c.in.toFixed(2) });
+  const endIn = h('input', { type: 'number', class: 'insp-num', min: '0', step: '0.01', value: c.out.toFixed(2) });
+  modal({
+    title: 'Set start and end',
+    body: h('div', {},
+      h('div', { class: 'pop-note' }, 'This clip keeps only the part between these times, in seconds from the start of its own file.'),
+      h('div', { class: 'crop-fields' },
+        h('label', { class: 'crop-field' }, h('span', {}, 'Start'), startIn),
+        h('label', { class: 'crop-field' }, h('span', {}, 'End'), endIn)),
+    ),
+    buttons: [
+      { label: 'Cancel', value: null },
+      { label: 'Set', kind: 'primary', value: 'ok' },
+    ],
+  }).then((v) => {
+    if (v !== 'ok') return;
+    let inn = Number(startIn.value);
+    let out = Number(endIn.value);
+    if (!Number.isFinite(inn) || !Number.isFinite(out)) { toast('Enter a start and an end.', 'warn'); return; }
+    inn = clamp(inn, srcStart, srcEnd);
+    out = clamp(out, srcStart, srcEnd);
+    if (image) {
+      const fd = projectFrameDur();
+      if (out - inn < fd) { toast('The end has to be after the start.', 'warn'); return; }
+      commit((doc) => {
+        const cl = doc.clips.find((x) => x.id === id);
+        if (cl) { cl.in = inn; cl.out = out; }
+      });
+      return;
+    }
+    const speed = c.speed || 1;
+    const fd = frameDur(m);
+    const kfMode = !store.doc.settings.smartCut && speed === 1 && c.reencode !== 'compat';
+    if (kfMode && !m.kf) { toast('Still analyzing keyframes for this file…', 'warn'); return; }
+    let moved = false;
+    if (kfMode) {
+      const a = nearestKeyframe(m, inn, -Infinity, out);
+      const b = nearestKeyframe(m, out, inn, Infinity, true);
+      if (a == null || b == null || b - a < fd) { toast('Those times do not land on keyframes.', 'warn'); return; }
+      if (Math.abs(a - inn) > fd * 0.5 || Math.abs(b - out) > fd * 0.5) moved = true;
+      inn = a;
+      out = b;
+    } else {
+      inn = quantizeFrame(m, inn);
+      out = quantizeFrame(m, out);
+      if (srcEnd - out < fd * 0.5) out = srcEnd;
+    }
+    if (out - inn < fd) { toast('The end has to be after the start.', 'warn'); return; }
+    commit((doc) => {
+      const cl = doc.clips.find((x) => x.id === id);
+      if (cl) { cl.in = inn; cl.out = out; }
+    });
+    if (moved) toast('The times moved to the nearest keyframes so this stays a stream copy.', 'info', 4000);
+  });
 }
 
 function setClipCrop(id, crop) {
@@ -350,8 +426,19 @@ function setClipCrop(id, crop) {
 
 function setGlobalCrop(crop) {
   commit((doc) => {
-    const prev = doc.settings.crop || { top: 0, bottom: 0, left: 0, right: 0 };
-    doc.settings.crop = { ...prev, ...crop };
+    const cur = doc.settings.crop || { top: 0, bottom: 0, left: 0, right: 0, color: '#000000' };
+    const remember = { ...(cur.remember || {}) };
+    const curMode = cur.mode || ((cur.top || cur.bottom || cur.left || cur.right) ? 'remove' : null);
+    if (curMode) remember[curMode] = cropEdges(cur);
+    if (!crop) { doc.settings.crop = { remember }; return; }
+    const mode = crop.mode || curMode || 'remove';
+    const switching = curMode !== mode;
+    const base = switching
+      ? { mode, top: 0, bottom: 0, left: 0, right: 0, color: '#000000', ...(remember[mode] || {}) }
+      : { ...cur, mode };
+    doc.settings.crop = { ...base, ...crop, mode, remember };
+    remember[mode] = cropEdges(doc.settings.crop);
+    doc.settings.crop.remember = remember;
   });
 }
 
@@ -418,10 +505,23 @@ function cropEditTarget() {
     };
   }
   const g = store.doc.settings.crop;
-  if (!anyClipCrop() && g && (g.top || g.bottom || g.left || g.right)) {
-    return { kind: 'global', crop: g, W, H };
+  const gMode = g && (g.mode === 'fit' || g.mode === 'fill' || g.mode === 'remove' || (!g.mode && (g.top || g.bottom || g.left || g.right)));
+  if (!anyClipCrop() && gMode) {
+    return { kind: 'global', crop: { mode: g.mode || 'remove', color: '#000000', ...g }, W, H };
   }
   return null;
+}
+
+function pictureRect(W, H) {
+  const fr = $('#frame').getBoundingClientRect();
+  const scale = fr.width && fr.height && W && H ? Math.min(fr.width / W, fr.height / H) : 0;
+  const width = W * scale;
+  const height = H * scale;
+  return {
+    left: (fr.width - width) / 2,
+    top: (fr.height - height) / 2,
+    width, height,
+  };
 }
 
 function layoutCropBox(target) {
@@ -429,6 +529,13 @@ function layoutCropBox(target) {
   const rect = $('#cropRect');
   if (!box || !rect) return;
   if (!target) { box.classList.add('hidden'); return; }
+  const pic = pictureRect(target.W, target.H);
+  box.style.left = `${pic.left}px`;
+  box.style.top = `${pic.top}px`;
+  box.style.width = `${pic.width}px`;
+  box.style.height = `${pic.height}px`;
+  box.style.right = 'auto';
+  box.style.bottom = 'auto';
   const top = target.crop.top || 0;
   const bottom = target.crop.bottom || 0;
   const left = target.crop.left || 0;
@@ -451,9 +558,10 @@ function bindCropBox() {
     e.preventDefault();
     e.stopPropagation();
     const edge = handle.dataset.edge;
-    const frame = $('#frame').getBoundingClientRect();
-    const sx = target.W / frame.width;
-    const sy = target.H / frame.height;
+    layoutCropBox(target);
+    const pic = box.getBoundingClientRect();
+    const sx = target.W / pic.width;
+    const sy = target.H / pic.height;
     const start = {
       x: e.clientX, y: e.clientY,
       top: target.crop.top || 0, bottom: target.crop.bottom || 0,
@@ -461,7 +569,11 @@ function bindCropBox() {
     };
     const evenLimit = (n, hi) => Math.min(evenPx(n), hi - (hi % 2));
     beginGesture();
+    store.ui.cropDrag = true;
+    try { handle.setPointerCapture(e.pointerId); } catch { /* already captured */ }
     const move = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      ev.preventDefault();
       const dx = (ev.clientX - start.x) * sx;
       const dy = (ev.clientY - start.y) * sy;
       const patch = {};
@@ -473,16 +585,33 @@ function bindCropBox() {
         ? (doc) => applyClipCrop(doc, target.id, patch)
         : (doc) => { doc.settings.crop = { ...(doc.settings.crop || {}), ...patch }; };
       liveUpdate(apply);
+      const insp = document.getElementById('inspector');
+      const scroll = insp ? insp.scrollTop : 0;
+      for (const [k, v] of Object.entries(patch)) {
+        const el = document.querySelector(`#inspector input[data-edge="${k}"]`);
+        if (el) el.value = String(v);
+      }
+      if (insp) insp.scrollTop = scroll;
       syncCropPreview();
     };
-    const up = () => {
+    const up = (ev) => {
+      if (ev && ev.pointerId !== e.pointerId) return;
+      store.ui.cropDrag = false;
       handle.removeEventListener('pointermove', move);
       handle.removeEventListener('pointerup', up);
+      handle.removeEventListener('pointercancel', up);
+      try { handle.releasePointerCapture(e.pointerId); } catch { /* already released */ }
       endGesture();
     };
     handle.addEventListener('pointermove', move);
     handle.addEventListener('pointerup', up);
+    handle.addEventListener('pointercancel', up);
   });
+  const frame = $('#frame');
+  if (frame && window.ResizeObserver) {
+    const ro = new ResizeObserver(() => layoutCropBox(cropEditTarget()));
+    ro.observe(frame);
+  }
 }
 
 function syncCropPreview() {
@@ -506,11 +635,12 @@ function syncCropPreview() {
   syncCropPreview.sig = sig;
   view.style.cssText = '';
   frame.classList.remove('crop-fit', 'crop-fill');
-  if (!ref) { frame.style.aspectRatio = '16 / 9'; frame.style.background = '#000'; return; }
-  if (editing) { frame.style.aspectRatio = `${editing.W} / ${editing.H}`; frame.style.background = '#000'; return; }
-  if (!crop) { frame.style.aspectRatio = `${W} / ${H}`; frame.style.background = '#000'; return; }
+  const setAr = (w, h) => frame.style.setProperty('--ar', String(w > 0 && h > 0 ? w / h : 16 / 9));
+  if (!ref) { setAr(16, 9); frame.style.background = '#000'; return; }
+  if (editing) { setAr(editing.W, editing.H); frame.style.background = '#000'; return; }
+  if (!crop) { setAr(W, H); frame.style.background = '#000'; return; }
   if (crop.mode === 'remove') {
-    frame.style.aspectRatio = `${crop.width} / ${crop.height}`;
+    setAr(crop.width, crop.height);
     frame.style.background = '#000';
     view.style.left = `${(-crop.left / crop.width) * 100}%`;
     view.style.top = `${(-crop.top / crop.height) * 100}%`;
@@ -518,7 +648,7 @@ function syncCropPreview() {
     view.style.height = `${(H / crop.height) * 100}%`;
     return;
   }
-  frame.style.aspectRatio = `${W} / ${H}`;
+  setAr(W, H);
   frame.style.background = crop.mode === 'fit' ? crop.color : '#000';
   frame.classList.add(crop.mode === 'fill' ? 'crop-fill' : 'crop-fit');
   view.style.clipPath = `inset(${(crop.top / H) * 100}% ${(crop.right / W) * 100}% ${(crop.bottom / H) * 100}% ${(crop.left / W) * 100}%)`;
@@ -554,8 +684,9 @@ function setVolume(id, v) {
 
 async function setSpeed(id, s) {
   const l = layout().find((x) => x.clip.id === id);
-  if (!l || (l.clip.speed || 1) === s) return;
-  if (s !== 1) {
+  if (!l || Math.abs((l.clip.speed || 1) - s) < 0.001) return;
+  s = Math.round(s * 10) / 10;
+  if (s !== 1 && (l.clip.speed || 1) === 1) {
     const ref = store.doc.reference;
     const ok = await modal({
       title: `Change speed to ${s}×?`,
@@ -564,10 +695,10 @@ async function setSpeed(id, s) {
         h('div', { class: 'reason' }, 'This clip will be re-encoded — this part of the export will NOT be lossless.'),
         h('div', {}, `Speed changes need new frames, so only this clip is re-encoded ${encodeEngine()} at the source resolution and frame rate${ref ? ` (${ref.width}×${ref.height} @ ${fpsLabel(ref.fps)} fps)` : ''}. All other clips stay stream-copied.`),
       ],
-      buttons: [{ label: 'Cancel', value: false }, { label: `Apply ${s}× (re-encode clip)`, value: true, kind: 'primary' }],
+      buttons: [{ label: 'Cancel', value: false }, { label: `Apply ${s.toFixed(1)}× (re-encode clip)`, value: true, kind: 'primary' }],
       dismissValue: false,
     });
-    if (!ok) return;
+    if (!ok) { renderSpeedPop(); return; }
   }
   updateClip(id, (c) => { c.speed = s; });
 }
@@ -583,7 +714,7 @@ function setReencode(id, v) {
 async function loadProject(text, filePath = null) {
   let o;
   try { o = JSON.parse(text); } catch { toast('This is not a valid project file.', 'error'); return; }
-  if (!o || o.app !== 'lossless-studio') { toast('This is not a Lossless Studio project.', 'error'); return; }
+  if (!o || o.app !== 'lossless-studio') { toast('This is not a Noctur Cut project.', 'error'); return; }
   player.pause();
   store.media.clear();
   store.mediaOrder = [];
@@ -686,6 +817,11 @@ function syncToolbar() {
   $('#btnMute').classList.toggle('on', !!(sel && sel.clip.muted));
   $('#btnMute').classList.toggle('toggle', true);
   $('#btnSnap').classList.toggle('on', store.doc.settings.snap);
+  const skip = skipSeconds();
+  const skipEl = $('#skipSec');
+  if (skipEl && document.activeElement !== skipEl) skipEl.value = String(skip);
+  $('#btnPrevFrame').title = `Back ${skip} seconds`;
+  $('#btnNextFrame').title = `Forward ${skip} seconds`;
   $('#chkSmartCut').checked = store.doc.settings.smartCut;
   $('#smartCutWarn').classList.toggle('hidden', !store.doc.settings.smartCut);
   const total = totalDuration();
@@ -718,14 +854,17 @@ function syncToolbar() {
 
 function renderSpeedPop() {
   const sel = selectedEntry();
+  const cur = sel ? Math.round((sel.clip.speed || 1) * 10) / 10 : 1;
   const pop = $('#speedPop');
+  const label = h('span', {}, `${cur.toFixed(1)}×`);
   pop.replaceChildren(
-    h('div', { class: 'pop-title' }, 'Clip speed'),
-    h('div', { class: 'speed-grid' }, [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 4].map((s) => h('button', {
-      class: sel && (sel.clip.speed || 1) === s ? 'on' : '',
-      onclick: () => { pop.classList.add('hidden'); if (sel) setSpeed(sel.clip.id, s); },
-    }, `${s}×`))),
-    h('div', { class: 'pop-note' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), ` Any speed other than 1× re-encodes this clip ${encodeEngine()}. That part is not lossless.`),
+    h('div', { class: 'pop-title' }, 'Clip speed', label),
+    h('input', {
+      class: 'speed-slider', type: 'range', min: '0.1', max: '4', step: '0.1', value: String(cur),
+      oninput: (e) => { label.textContent = `${Number(e.target.value).toFixed(1)}×`; },
+      onchange: (e) => { if (sel) setSpeed(sel.clip.id, Number(e.target.value)); },
+    }),
+    h('div', { class: 'pop-note' }, '0.1× to 4.0×, in steps of 0.1. Any speed other than 1.0× re-encodes this clip ', encodeEngine(), '. That part is not lossless.'),
   );
 }
 
@@ -742,6 +881,7 @@ function onChange(kind) {
       renderQueued = false;
       timeline.render();
       renderLibrary({ onAdd: (id) => addToTimeline(id), onRemove: removeMedia });
+      if (store.ui.cropDrag) return;
       renderInspector({
         onMute: toggleMute, onVolume: setVolume, onSpeed: setSpeed, onSetReencode: setReencode,
         onDeleteOverlay: deleteOverlay, onDuplicateOverlay: duplicateOverlay, onReorderOverlay: reorderOverlay,
@@ -749,6 +889,7 @@ function onChange(kind) {
         onImageDuration: (id, d) => updateImageClip(id, { out: (store.doc.clips.find((c) => c.id === id)?.in || 0) + d }),
         onClipCrop: setClipCrop,
         onGlobalCrop: setGlobalCrop,
+        onShowCropAll: () => { store.ui.selected = null; emit('ui'); },
         onExtractAudio: extractAudio,
       });
       syncToolbar();
@@ -783,6 +924,8 @@ function setupIcons() {
   setIcon($('#btnZoomOut'), 'zoomOut');
   setIcon($('#btnZoomIn'), 'zoomIn');
   setIcon($('#btnFit'), 'fit');
+  setIcon($('#btnToggleLib'), 'panelLeft');
+  setIcon($('#btnToggleInsp'), 'panelRight');
   $('.overlay-head').innerHTML = `${icon('text')}<span>Text</span>`;
   $('.video-head').innerHTML = `${icon('film')}<span>Video</span>`;
   $('.audio-head').innerHTML = `${icon('audio')}<span>Audio</span>`;
@@ -802,8 +945,15 @@ function wire() {
   $('#projectName').addEventListener('input', (e) => { store.doc.name = e.target.value || 'Untitled project'; autosave(); });
 
   $('#btnPlay').onclick = () => player.toggle();
-  $('#btnPrevFrame').onclick = () => player.step(-1);
-  $('#btnNextFrame').onclick = () => player.step(1);
+  $('#btnPrevFrame').onclick = () => player.seek(Math.max(0, player.time - skipSeconds()));
+  $('#btnNextFrame').onclick = () => player.seek(Math.min(player.duration, player.time + skipSeconds()));
+  $('#skipSec').addEventListener('change', (e) => {
+    let n = Math.round(Number(e.target.value));
+    if (!Number.isFinite(n)) n = 5;
+    n = clamp(n, 1, 20);
+    e.target.value = String(n);
+    commit((doc) => { doc.settings.skip = n; });
+  });
   $('#btnHome').onclick = () => player.seek(0);
   $('#btnEnd').onclick = () => player.seek(player.duration);
 
@@ -813,14 +963,23 @@ function wire() {
   $('#btnDelete').onclick = deleteSelected;
   $('#btnMute').onclick = () => toggleMute();
   $('#btnSnap').onclick = () => { store.doc.settings.snap = !store.doc.settings.snap; emit('ui'); autosave(); };
+  const toggleSide = (btn, cls, openTitle, closedTitle) => {
+    const ws = $('#workspace');
+    ws.classList.toggle(cls);
+    const open = !ws.classList.contains(cls);
+    btn.classList.toggle('on', open);
+    btn.title = open ? openTitle : closedTitle;
+  };
+  $('#btnToggleLib').onclick = () => toggleSide($('#btnToggleLib'), 'lib-collapsed', 'Hide media panel', 'Show media panel');
+  $('#btnToggleInsp').onclick = () => toggleSide($('#btnToggleInsp'), 'insp-collapsed', 'Hide details panel', 'Show details panel');
   $('#chkSmartCut').onchange = async (e) => {
     if (e.target.checked) {
       const ok = await modal({
         title: 'Enable frame-accurate cuts?',
         icon: 'warn',
         body: [
-          h('div', {}, 'Trims and splits will no longer snap to keyframes. At each cut that is not on a keyframe, only the partial GOP between the cut and the nearest keyframe is re-encoded (CRF 14) — typically a fraction of a second. Everything else stays stream-copied.'),
-          h('div', { class: 'reason' }, 'Those boundary frames are not lossless. Clips with such cuts get a "SMART CUT" badge.'),
+          h('div', {}, 'You can cut on any frame, down to a few milliseconds. The short stretch from that cut back to the previous keyframe is re-encoded. The rest of the video is copied unchanged.'),
+          h('div', { class: 'reason' }, 'That short stretch is not lossless. The clip is marked SMART CUT.'),
         ],
         buttons: [{ label: 'Cancel', value: false }, { label: 'Enable', value: true, kind: 'primary' }],
         dismissValue: false,
@@ -891,10 +1050,8 @@ function onKey(e) {
   }
   if (k === ' ') { e.preventDefault(); player.toggle(); }
   else if (k === 't' || k === 'T') { e.preventDefault(); showTab('text'); addText('plain'); }
-  else if (k === 'ArrowLeft' && e.shiftKey) { e.preventDefault(); player.seek(Math.max(0, player.time - 1)); }
-  else if (k === 'ArrowRight' && e.shiftKey) { e.preventDefault(); player.seek(Math.min(player.duration, player.time + 1)); }
-  else if (k === 'ArrowLeft') { e.preventDefault(); player.step(-1); }
-  else if (k === 'ArrowRight') { e.preventDefault(); player.step(1); }
+  else if (k === 'ArrowLeft') { e.preventDefault(); player.seek(Math.max(0, player.time - skipSeconds())); }
+  else if (k === 'ArrowRight') { e.preventDefault(); player.seek(Math.min(player.duration, player.time + skipSeconds())); }
   else if (k === 'Home') { e.preventDefault(); player.seek(0); }
   else if (k === 'End') { e.preventDefault(); player.seek(player.duration); }
   else if (k === 's' || k === 'S') { e.preventDefault(); split(); }
@@ -918,10 +1075,10 @@ async function init() {
   renderCatalogs({ onAddText: addText, onAddShape: addShape, onAddMask: addMask });
   timeline = new Timeline({
     onSeek: (t) => player.seek(t),
-    onDropMedia: (id, idx) => addToTimeline(id, idx),
-    onDropFiles: async (files, idx) => {
+    onDropMedia: (id, idx, track) => addToTimeline(id, idx, track),
+    onDropFiles: async (files, idx, track) => {
       const ids = await importPaths(files.map((f) => api.pathForFile(f)).filter(Boolean));
-      for (const [k, id] of ids.entries()) await addToTimeline(id, idx + k);
+      for (const [k, id] of ids.entries()) await addToTimeline(id, idx + k, track);
     },
     onSelect: (id) => {
       select(id);
@@ -930,6 +1087,7 @@ async function init() {
       if (o && !player.playing && !isActive(o, player.time)) player.seek(o.start);
     },
     onZoom: (pps) => { $('#zoomRange').value = String(zoomToSlider(pps)); },
+    onSetRange: (id) => setClipRange(id),
   });
   player.on('time', (t) => {
     store.ui.time = t;

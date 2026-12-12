@@ -1,13 +1,11 @@
 import {
   store, layout, clipStatus, isKeyframe, isSourceEnd, projectSummary, totalDuration, selectedOverlay, overlayCost,
-  beginGesture, liveUpdate, endGesture, commit, isImageClip, projectFrameDur, frameSize, clipCropInfo, anyClipCrop, globalCropInfo, encodeEngine,
+  beginGesture, liveUpdate, endGesture, commit, isImageClip, projectFrameDur, frameSize, clipCropInfo, globalCropInfo,
 } from './store.js';
 import { $, h, fmtTime, fmtPrecise, icon, clamp } from './util.js';
 import { codecLabel, fpsLabel } from '../../shared/compat.mjs';
 import { evenPx } from '../../shared/crop.mjs';
 import { FONTS, SWATCHES, TEXT_PRESETS, overlayLabel, overlayBox } from './overlays.js';
-
-const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 4];
 
 function kv(rows) {
   return h('div', { class: 'kv' }, rows.flatMap(([k, v]) => [h('div', { class: 'k' }, k), h('div', { class: 'v' }, v)]));
@@ -22,6 +20,7 @@ const card = (title, ...children) => h('div', { class: 'card' }, h('h3', {}, tit
 export function renderInspector(actions) {
   const root = $('#inspector');
   const sel = store.ui.selected || '';
+  const scroll = root.scrollTop;
   // Don't rebuild under the user's cursor while they type or drag a slider; the value is already live.
   const ae = document.activeElement;
   if (root.dataset.sel === sel && ae && root.contains(ae) && ae.matches('textarea, input:not([type=checkbox])') && !store.ui.focusText) return;
@@ -29,6 +28,7 @@ export function renderInspector(actions) {
   const o = selectedOverlay();
   const l = o ? null : layout().find((x) => x.clip.id === store.ui.selected);
   root.replaceChildren(...(o ? overlayView(o, actions) : l ? (isImageClip(l.clip) ? imageView(l, actions) : clipView(l, actions)) : projectView(actions)));
+  root.scrollTop = scroll;
   if (store.ui.focusText) {
     store.ui.focusText = false;
     const ta = root.querySelector('textarea');
@@ -270,9 +270,10 @@ function imageView(l, actions) {
   return out;
 }
 
-function pxInput(value, onCommit) {
+function pxInput(value, edge, onCommit) {
   return h('input', {
     type: 'number', class: 'insp-num', min: '0', step: '2', value: String(value || 0),
+    'data-edge': edge,
     onchange: (e) => onCommit(evenPx(e.target.value)),
   });
 }
@@ -280,7 +281,7 @@ function pxInput(value, onCommit) {
 function cropFields(crop, onChange) {
   const c = crop || { top: 0, bottom: 0, left: 0, right: 0 };
   const field = (k, label) => h('label', { class: 'crop-field' },
-    h('span', {}, label), pxInput(c[k], (v) => onChange({ [k]: v })));
+    h('span', {}, label), pxInput(c[k], k, (v) => onChange({ [k]: v })));
   return h('div', { class: 'crop-fields' }, field('top', 'Top'), field('bottom', 'Bottom'), field('left', 'Left'), field('right', 'Right'));
 }
 
@@ -291,11 +292,7 @@ function clipCropCard(l, actions) {
   const info = clipCropInfo(c, l.media);
   const setMode = (m) => {
     if (m === 'none') { actions.onClipCrop(c.id, null); return; }
-    actions.onClipCrop(c.id, {
-      mode: m, top: (c.crop && c.crop.top) || 0, bottom: (c.crop && c.crop.bottom) || 0,
-      left: (c.crop && c.crop.left) || 0, right: (c.crop && c.crop.right) || 0,
-      color: (c.crop && c.crop.color) || '#000000',
-    });
+    actions.onClipCrop(c.id, { mode: m });
   };
   const setEdge = (patch) => actions.onClipCrop(c.id, patch);
   const modes = [['none', 'None'], ['remove', 'Remove'], ['fit', 'Fit'], ['fill', 'Fill']];
@@ -312,7 +309,7 @@ function clipCropCard(l, actions) {
   }
   if (info && info.mode === 'remove') {
     body.push(h('div', { class: 'row' }, h('span', { class: 'badge ok' }, 'LOSSLESS'), h('span', { class: 'cost' }, `${info.width}×${info.height}`)));
-    body.push(h('div', { class: 'pop-note' }, 'Edges are removed. Nothing is re-encoded. Every video clip needs this same crop, or the export stays blocked. Crop all stays off.'));
+    body.push(h('div', { class: 'pop-note' }, 'Edges are cut off. The kept picture is not scaled, padded, or changed. Every video clip needs this same crop, or the export stays blocked. Crop all stays off.'));
   } else if (info && info.mode === 'fit') {
     body.push(h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), h('span', { class: 'cost' }, 'this clip only')));
     body.push(h('div', { class: 'row' }, h('label', {}, 'Border colour'), h('div', { class: 'swatches' },
@@ -341,27 +338,59 @@ function clipCropCard(l, actions) {
 
 function projectCropCard(actions) {
   const { width, height } = frameSize();
-  const locked = anyClipCrop();
-  const saved = store.doc.settings.crop || { top: 0, bottom: 0, left: 0, right: 0 };
-  const info = globalCropInfo();
-  const set = (next) => actions.onGlobalCrop(next);
+  const saved = store.doc.settings.crop || { top: 0, bottom: 0, left: 0, right: 0, color: '#000000' };
   const ref = store.doc.reference;
   const codec = ref && ref.audio[0] && ref.audio[0].codec;
-  return card('Crop all',
-    locked ? h('div', { class: 'pop-note' }, 'A clip has its own crop, so Crop all is off. Clear that clip\'s crop (set it to None) to crop the whole video at once.') : null,
-    h('fieldset', { class: 'crop-set', disabled: locked }, cropFields(saved, set)),
-    h('div', { class: 'pop-note' }, `Drag the box on the preview, or type even pixels of the project frame (${width}×${height}). Applied at export, with the merge. No re-encode.`),
-    info ? h('div', { class: 'row' }, h('span', { class: 'badge ok' }, 'LOSSLESS'), h('span', { class: 'cost' }, `Output ${info.width}×${info.height}`)) : null,
-    h('button', {
-      class: 'btn small',
-      disabled: !codec || !store.doc.clips.length,
-      title: 'Save the timeline\'s audio as its own file, joined the same way as an export. The videos keep their audio.',
-      onclick: () => actions.onExtractAudio(null),
-    }, h('span', { html: icon('audio') }), 'Extract timeline audio'));
+  const mode = saved.mode || ((saved.top || saved.bottom || saved.left || saved.right) ? 'remove' : 'none');
+  const info = globalCropInfo();
+  const setMode = (m) => {
+    if (m === 'none') { actions.onGlobalCrop(null); return; }
+    actions.onGlobalCrop({ mode: m });
+  };
+  const setEdge = (patch) => actions.onGlobalCrop(patch);
+  const modes = [['none', 'None'], ['remove', 'Remove'], ['fit', 'Fit'], ['fill', 'Fill']];
+  const clipOwnsCrop = store.doc.clips.some((c) => !isImageClip(c) && c.crop && c.crop.mode);
+  const body = [
+    clipOwnsCrop ? h('div', { class: 'pop-note' }, 'A clip has its own crop, so Crop all is not used yet. Select that clip and set Crop to None.') : null,
+    h('div', { class: 'seg' }, modes.map(([id, name]) => h('button', {
+    class: mode === id ? 'on' : '',
+    title: id === 'remove' ? 'Cut the edges off every clip. Same lossless crop as one clip.' : id === 'fit' ? 'Cut the edges on every clip, keep the picture 1:1, fill the border with a colour. Same re-encode as one clip.' : id === 'fill' ? 'Cut the edges on every clip and scale the rest to fill the frame. Same re-encode as one clip.' : 'No crop on the whole timeline',
+    onclick: () => setMode(id),
+  }, name)))];
+  if (mode !== 'none') {
+    body.push(cropFields(saved, setEdge));
+    body.push(h('div', { class: 'pop-note' }, `Drag the box on the preview, or type even pixels of the project frame (${width}×${height}). This is applied to every clip that does not have its own crop.`));
+  }
+  if (info && info.mode === 'remove') {
+    body.push(h('div', { class: 'row' }, h('span', { class: 'badge ok' }, 'LOSSLESS'), h('span', { class: 'cost' }, `Output ${info.width}×${info.height}`)));
+    body.push(h('div', { class: 'pop-note' }, 'Edges are cut off. The kept picture is not scaled, padded, or changed. Frame rate stays.'));
+  } else if (info && info.mode === 'fit') {
+    body.push(h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), h('span', { class: 'cost' }, 'every clip')));
+    body.push(h('div', { class: 'row' }, h('label', {}, 'Border colour'), h('div', { class: 'swatches' },
+      ...SWATCHES.map((col) => h('button', {
+        class: `swatch${col === info.color ? ' on' : ''}`, style: { background: col }, title: col,
+        onclick: () => actions.onGlobalCrop({ color: col }),
+      })),
+      h('input', {
+        type: 'color', class: 'swatch-pick', value: info.color, title: 'Custom colour',
+        onchange: (e) => actions.onGlobalCrop({ color: e.target.value }),
+      }))));
+    body.push(h('div', { class: 'pop-note' }, 'Kept picture stays 1:1 and centred. Every clip is re-encoded the same way as a single Fit crop. Frame size and frame rate stay.'));
+  } else if (info && info.mode === 'fill') {
+    body.push(h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), h('span', { class: 'cost' }, 'every clip')));
+    body.push(h('div', { class: 'pop-note' }, 'The box is scaled up to fill the frame. Every clip is re-encoded the same way as a single Fill crop. Frame size and frame rate stay.'));
+  }
+  body.push(h('button', {
+    class: 'btn small',
+    disabled: !codec || !store.doc.clips.length,
+    title: 'Save the timeline\'s audio as its own file, joined the same way as an export. The videos keep their audio.',
+    onclick: () => actions.onExtractAudio(null),
+  }, h('span', { html: icon('audio') }), 'Extract timeline audio'));
+  return card('Crop all', ...body);
 }
 
 function clipView(l, actions) {
-  const { onMute, onVolume, onSpeed, onSetReencode } = actions;
+  const { onSetReencode } = actions;
   const c = l.clip;
   const m = l.media;
   const st = clipStatus(c, m);
@@ -395,24 +424,12 @@ function clipView(l, actions) {
       : h('button', { class: 'btn small primary', onclick: () => onSetReencode(c.id, 'compat') }, 'Re-encode only this clip to match'));
   }
   out.push(exp);
-
-  const vol = Math.round((c.volume ?? 1) * 100);
-  const volVal = h('span', {}, `${vol}%`);
-  const range = h('input', {
-    type: 'range', min: '0', max: '200', step: '5', value: String(vol), disabled: !!c.muted,
-    oninput: (e) => { volVal.textContent = `${e.target.value}%`; },
-    onchange: (e) => onVolume(c.id, Number(e.target.value) / 100),
-  });
-  out.push(h('div', { class: 'card' }, h('h3', {}, 'Audio'),
-    h('div', { class: 'row' }, h('label', {}, 'Mute clip'), h('button', { class: `btn small${c.muted ? ' primary' : ''}`, onclick: () => onMute(c.id) }, c.muted ? 'Muted' : 'Mute')),
-    h('div', { class: 'row' }, h('label', {}, 'Volume'), volVal),
-    range,
-    h('div', { class: 'pop-note' }, 'Mute and volume re-encode only this clip\'s audio. The video stays stream-copied.')));
-
   out.push(clipCropCard(l, actions));
-  out.push(h('div', { class: 'card' }, h('h3', {}, 'Speed'),
-    h('div', { class: 'seg' }, SPEEDS.map((s) => h('button', { class: (c.speed || 1) === s ? 'on' : '', onclick: () => onSpeed(c.id, s) }, `${s}×`))),
-    h('div', { class: 'pop-note' }, `Any speed other than 1× re-encodes this clip ${encodeEngine()}. That part is not lossless.`)));
+  out.push(h('button', {
+    class: 'btn small',
+    title: 'Clear the selection and open Crop all',
+    onclick: () => actions.onShowCropAll(),
+  }, 'Crop all'));
   return out;
 }
 
@@ -441,7 +458,7 @@ function projectView(actions) {
     if (s.partial) c.append(mode('warn', `${s.partial} clip(s) with frame-accurate cuts (boundary GOPs re-encoded).`));
     if (s.images) c.append(mode('warn', `${s.images} image(s): each encoded as its own short segment.`));
     if (s.overlaySeconds > 0) c.append(mode('warn', `Text & graphics re-encode ${s.overlaySeconds.toFixed(1)} s of video (keyframe-aligned spans only).`));
-    if (s.crop) c.append(mode('ok', `Crop all: the export is cut to ${s.crop} with no re-encode.`));
+    if (s.crop && !s.reencode) c.append(mode('ok', `Crop all: the export is cut to ${s.crop} with no re-encode.`));
     if (s.audio) c.append(mode('info', `${s.audio} clip(s) with audio-only changes (video stream-copied).`));
     if (!s.blocked && !s.reencode && !s.partial && !s.images && !(s.overlaySeconds > 0)) c.append(mode('ok', 'Video will be 100% stream-copied (lossless).'));
     else if (!s.blocked) c.append(mode('ok', 'Everything not listed above is stream-copied (bit-identical).'));

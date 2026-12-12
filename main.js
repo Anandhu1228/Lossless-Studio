@@ -85,7 +85,7 @@ function createWindow() {
     minWidth: 1100,
     minHeight: 680,
     backgroundColor: '#141318',
-    title: 'Lossless Studio',
+    title: 'Noctur Cut',
     icon: path.join(__dirname, 'build', 'icon.png'),
     show: false,
     autoHideMenuBar: true,
@@ -200,7 +200,7 @@ ipcMain.handle('app:info', async () => {
     ffmpeg: stdout.toString('utf8').split(/\r?\n/)[0],
     encoders,
     gpu,
-    gpuLabel: { h264: vendor(gpu.h264), hevc: vendor(gpu.hevc) },
+    gpuLabel: { h264: vendor(gpu.h264), hevc: vendor(gpu.hevc), av1: vendor(gpu.av1) },
     videosDir: app.getPath('videos'),
   };
 });
@@ -317,14 +317,17 @@ ipcMain.handle('project:autosave', async (_e, json) => {
 
 ipcMain.handle('project:loadAutosave', async () => {
   if (SELFTEST) return null;
-  try { return await fsp.readFile(autosavePath(), 'utf8'); } catch { return null; }
+  try { return await fsp.readFile(autosavePath(), 'utf8'); } catch { /* first launch under the new name */ }
+  try {
+    return await fsp.readFile(path.join(app.getPath('appData'), 'Lossless Studio', 'autosave.lsproj'), 'utf8');
+  } catch { return null; }
 });
 
 ipcMain.handle('project:saveDialog', async (_e, name) => {
   const r = await dialog.showSaveDialog(win, {
     title: 'Save project',
     defaultPath: path.join(app.getPath('documents'), `${sanitizeName(name)}.lsproj`),
-    filters: [{ name: 'Lossless Studio project', extensions: ['lsproj'] }],
+    filters: [{ name: 'Noctur Cut project', extensions: ['lsproj'] }],
   });
   return r.canceled ? null : r.filePath;
 });
@@ -339,7 +342,7 @@ ipcMain.handle('project:open', async () => {
   const r = await dialog.showOpenDialog(win, {
     title: 'Open project',
     properties: ['openFile'],
-    filters: [{ name: 'Lossless Studio project', extensions: ['lsproj', 'json'] }],
+    filters: [{ name: 'Noctur Cut project', extensions: ['lsproj', 'json'] }],
   });
   if (r.canceled) return null;
   return { filePath: r.filePaths[0], json: await fsp.readFile(r.filePaths[0], 'utf8') };

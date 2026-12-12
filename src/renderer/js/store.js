@@ -101,9 +101,12 @@ export function projectFrameDur() {
 
 /** How a re-encode runs on this PC. Lossless stream copy never uses this. */
 export function encodeEngine() {
-  const hevc = store.doc.reference && store.doc.reference.vcodec === 'hevc';
-  const who = store.info && store.info.gpuLabel && store.info.gpuLabel[hevc ? 'hevc' : 'h264'];
-  return who ? `on the ${who} GPU` : `with ${hevc ? 'libx265' : 'libx264'} CRF 14, slow`;
+  const codec = (store.doc.reference && store.doc.reference.vcodec) || 'h264';
+  const who = store.info && store.info.gpuLabel && store.info.gpuLabel[codec];
+  if (who) return `on the ${who} GPU`;
+  if (codec === 'hevc') return 'with libx265 CRF 14, slow';
+  if (codec === 'av1') return 'with libaom-av1';
+  return 'with libx264 CRF 14, slow';
 }
 
 export function frameSize() {
@@ -130,7 +133,9 @@ export function anyClipCrop() {
 /** Project-wide crop & remove. Off while any clip has its own crop. */
 export function globalCropInfo() {
   if (anyClipCrop()) return null;
-  const n = normalizeCrop({ ...(store.doc.settings.crop || {}), mode: 'remove' }, frameSize().width, frameSize().height);
+  const c = store.doc.settings.crop || {};
+  const mode = c.mode === 'fit' || c.mode === 'fill' ? c.mode : 'remove';
+  const n = normalizeCrop({ ...c, mode }, frameSize().width, frameSize().height);
   return n && !n.error ? n : null;
 }
 
@@ -279,6 +284,13 @@ export function projectSummary() {
   const ov = overlayEncodeRanges();
   const overlaySeconds = ov.filter((r) => !r.already).reduce((a, r) => a + (r.end - r.start), 0);
   const g = globalCropInfo();
+  if (g && g.mode !== 'remove') {
+    for (const c of store.doc.clips) {
+      if (isImageClip(c)) continue;
+      const s = clipStatus(c);
+      if (!s.blocked && s.video !== 'encode' && s.video !== 'partial') reencode++;
+    }
+  }
   return {
     reencode, partial, audio, blocked, images, overlays: store.doc.overlays.length, overlaySeconds,
     crop: g ? `${g.width}×${g.height}` : null,

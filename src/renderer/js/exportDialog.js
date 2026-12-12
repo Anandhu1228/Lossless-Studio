@@ -37,7 +37,11 @@ function bigBadge(lossless, title, sub) {
 
 function planBadge(plan) {
   const enc = plan.parts.filter((p) => p.videoMode === 'encode');
-  const cropNote = plan.outputCrop ? ` Crop & remove cuts the picture to ${plan.outputCrop.width}×${plan.outputCrop.height} without re-encoding.` : '';
+  if (plan.cropExact && plan.outputCrop) {
+    return bigBadge(true, 'Lossless crop',
+      `The edges are cut off. The picture is ${plan.outputCrop.width}×${plan.outputCrop.height}. The kept picture is unchanged.`);
+  }
+  const cropNote = plan.outputCrop ? ` Crop & remove cuts the edges off to ${plan.outputCrop.width}×${plan.outputCrop.height}. The frames are copied, not scaled or re-encoded.` : '';
   if (!enc.length) {
     return bigBadge(true, plan.outputCrop ? 'Lossless, with crop & remove' : 'Lossless: video stream copied',
       (plan.audioReencoded ? 'Audio is re-encoded only where clips are muted or have a volume change.' : 'Every frame is copied bit-for-bit from your originals.') + cropNote);
@@ -160,7 +164,9 @@ export async function openExportDialog() {
   function showResult(res) {
     const v = res.verification;
     const enc = v.reencoded;
-    const head = enc.length === 0
+    const head = v.cropExact
+      ? bigBadge(true, 'Lossless crop', `The edges are cut off. The kept picture is unchanged. Output is ${v.output.width}×${v.output.height}.`)
+      : enc.length === 0
       ? bigBadge(true, 'Lossless: video stream copied', v.audioReencoded.length ? `Audio re-encoded only in ${v.audioReencoded.length} segment(s) (mute / volume).` : 'Every frame was copied bit-for-bit from the source files.')
       : bigBadge(false, `${enc.length} segment${enc.length > 1 ? 's were' : ' was'} re-encoded (not lossless)`, 'All other segments were stream-copied.');
     const segList = (arr) => h('div', { class: 'plan-list' }, arr.map((s) => h('div', { class: 'plan-item' },
@@ -212,7 +218,7 @@ export async function openExportDialog() {
     };
     const resultButtons = () => dlg.setButtons([
       { label: 'Show in folder', onClick: () => api.showItem(res.outPath) },
-      { label: 'Deep verify (packet hashes)', onClick: deep },
+      ...(v.cropExact ? [] : [{ label: 'Deep verify (packet hashes)', onClick: deep }]),
       { label: 'Done', kind: 'primary', onClick: () => dlg.close(true) },
     ]);
     resultButtons();

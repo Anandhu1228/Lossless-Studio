@@ -9,10 +9,10 @@ const PAD = 16;
 const RULER = 28;
 const O_TOP = 32;
 const O_H = 58;
-const V_TOP = 96;
 const V_H = 70;
-const A_TOP = 172;
+const V_GAP = 6;
 const A_H = 44;
+const MAX_TRACKS = 4;
 const SNAP_PX = 8;
 export const MIN_PPS = 0.05;
 export const MAX_PPS = 1200;
@@ -29,7 +29,12 @@ export class Timeline {
     this.insertEl = $('#tlInsert');
     this.snapEl = $('#tlSnap');
     this.playhead = $('#tlPlayhead');
+    this.hover = $('#tlHover');
+    this.hoverTop = $('#tlHoverTop');
+    this.hoverBot = $('#tlHoverBot');
     this.tip = $('#tlTip');
+    this.menu = h('div', { class: 'clip-menu hidden' });
+    document.body.append(this.menu);
     this.emptyEl = $('#tlEmpty');
     this.pps = 40;
     this.autoFit = true;
@@ -42,9 +47,19 @@ export class Timeline {
     this.time = 0;
 
     new ResizeObserver(() => { if (this.autoFit) this.fit(); this.resizeCanvas(); }).observe(this.area);
-    this.scroll.addEventListener('scroll', () => this.requestDraw());
+    this.scroll.addEventListener('scroll', () => {
+      const heads = document.querySelector('.tl-heads');
+      if (heads) heads.style.transform = `translateY(${-this.scroll.scrollTop}px)`;
+      this.requestDraw();
+    });
     this.area.addEventListener('wheel', (e) => this.onWheel(e), { passive: false });
     this.content.addEventListener('pointerdown', (e) => this.onPointerDown(e));
+    this.content.addEventListener('pointermove', (e) => this.onHover(e));
+    this.area.addEventListener('pointerleave', () => this.hideHover());
+    this.content.addEventListener('contextmenu', (e) => this.onContextMenu(e));
+    document.addEventListener('pointerdown', (e) => {
+      if (!this.menu.contains(e.target)) this.menu.classList.add('hidden');
+    });
     this.area.addEventListener('dragover', (e) => this.onDragOver(e));
     this.area.addEventListener('dragleave', (e) => { if (!this.area.contains(e.relatedTarget)) this.hideInsert(); });
     this.area.addEventListener('drop', (e) => this.onDrop(e));
@@ -52,6 +67,29 @@ export class Timeline {
   }
 
   x(t) { return PAD + t * this.pps; }
+
+  trackCount() {
+    let used = 1;
+    for (const c of store.doc.clips) used = Math.max(used, (c.track || 0) + 1);
+    return Math.min(MAX_TRACKS, used);
+  }
+
+  videoTop(track) { return O_TOP + O_H + V_GAP + track * (V_H + V_GAP); }
+
+  audioTop() { return this.videoTop(this.trackCount()) + V_GAP; }
+
+  trackAt(clientY) {
+    const r = this.scroll.getBoundingClientRect();
+    const y = clientY - r.top + this.scroll.scrollTop;
+    const n = this.trackCount();
+    for (let i = 0; i < n; i++) {
+      const top = this.videoTop(i);
+      if (y >= top && y < top + V_H) return i;
+    }
+    const next = this.videoTop(n);
+    if (n < MAX_TRACKS && y >= next && y < next + V_H) return n;
+    return null;
+  }
   tAt(clientX) {
     const r = this.scroll.getBoundingClientRect();
     return (clientX - r.left + this.scroll.scrollLeft - PAD) / this.pps;
@@ -87,8 +125,13 @@ export class Timeline {
       e.preventDefault();
       this.zoomBy(e.deltaY < 0 ? 1.2 : 1 / 1.2, e.clientX);
     } else {
-      e.preventDefault();
-      this.scroll.scrollLeft += Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        e.preventDefault();
+        this.scroll.scrollLeft += e.deltaX;
+      } else if (this.content.offsetHeight > this.scroll.clientHeight) {
+        e.preventDefault();
+        this.scroll.scrollTop += e.deltaY;
+      }
     }
   }
 
@@ -109,6 +152,16 @@ export class Timeline {
     const total = this.L.length ? this.L[this.L.length - 1].end : 0;
     const ovEnd = store.doc.overlays.reduce((m, o) => Math.max(m, o.end), 0);
     this.content.style.width = `${Math.max(this.area.clientWidth, this.x(Math.max(total, ovEnd)) + PAD + 300)}px`;
+    const lanes = this.trackCount();
+    const bodyH = this.audioTop() + A_H + 16;
+    this.content.style.height = `${bodyH}px`;
+    const head = document.querySelector('.video-head');
+    if (head) {
+      head.style.height = `${lanes * V_H + (lanes - 1) * V_GAP}px`;
+      head.innerHTML = lanes === 1
+        ? '<span class="vlane">Video</span>'
+        : Array.from({ length: lanes }, (_, i) => `<span class="vlane">V${i + 1}</span>`).join('');
+    }
     this.emptyEl.classList.toggle('hidden', this.L.length > 0);
     this.encRanges = overlayEncodeRanges();
     this.renderClips();
@@ -182,10 +235,13 @@ export class Timeline {
       }
       const left = `${this.x(l.start)}px`;
       const width = `${Math.max(3, l.dur * this.pps)}px`;
+      const vTop = `${this.videoTop(Math.min(MAX_TRACKS - 1, c.track || 0))}px`;
+      const aTop = `${this.audioTop()}px`;
       const st = clipStatus(c, l.media);
       for (const el of [pair.v, pair.a]) {
         el.style.left = left;
         el.style.width = width;
+        el.style.top = el.classList.contains('a') ? aTop : vTop;
         el.classList.toggle('selected', store.ui.selected === c.id);
       }
       pair.v.classList.toggle('blocked', st.blocked);
@@ -254,14 +310,15 @@ export class Timeline {
     const H = this.area.clientHeight;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
+    ctx.translate(0, -this.scroll.scrollTop);
     const sl = this.scroll.scrollLeft;
-    ctx.fillStyle = '#18171e';
-    ctx.fillRect(0, V_TOP, W, V_H);
-    ctx.fillRect(0, A_TOP, W, A_H);
-    ctx.fillStyle = '#15141a';
+    ctx.fillStyle = '#1a1a1a';
+    for (let i = 0; i < this.trackCount(); i++) ctx.fillRect(0, this.videoTop(i), W, V_H);
+    ctx.fillRect(0, this.audioTop(), W, A_H);
+    ctx.fillStyle = '#141414';
     ctx.fillRect(0, O_TOP, W, O_H);
     if (!store.doc.overlays.length && this.L.length) {
-      ctx.fillStyle = '#4d4a5a';
+      ctx.fillStyle = '#8a8a8a';
       ctx.font = '12px "Segoe UI", sans-serif';
       ctx.fillText('Text, shapes and blur masks appear here — add them from the Text and Graphics tabs', 12, O_TOP + O_H / 2 + 4);
     }
@@ -285,20 +342,21 @@ export class Timeline {
       if (x1 <= x0) continue;
       ctx.save();
       ctx.beginPath();
-      ctx.rect(x0, V_TOP, x1 - x0, V_H);
+      const y = this.videoTop(0);
+      ctx.rect(x0, y, x1 - x0, V_H);
       ctx.clip();
-      ctx.fillStyle = '#f5b94222';
-      ctx.fillRect(x0, V_TOP, x1 - x0, V_H);
-      ctx.strokeStyle = '#f5b94266';
+      ctx.fillStyle = '#ffffff18';
+      ctx.fillRect(x0, y, x1 - x0, V_H);
+      ctx.strokeStyle = '#ffffff44';
       ctx.lineWidth = 2;
       ctx.beginPath();
       for (let x = x0 - V_H - ((x0 + sl) % 12); x < x1; x += 12) {
-        ctx.moveTo(x, V_TOP + V_H);
-        ctx.lineTo(x + V_H, V_TOP);
+        ctx.moveTo(x, y + V_H);
+        ctx.lineTo(x + V_H, y);
       }
       ctx.stroke();
-      ctx.fillStyle = '#f5b942';
-      ctx.fillRect(x0, V_TOP, x1 - x0, 3);
+      ctx.fillStyle = '#e8e8e8';
+      ctx.fillRect(x0, y, x1 - x0, 3);
       ctx.restore();
     }
   }
@@ -309,8 +367,8 @@ export class Timeline {
     const minor = major / 5;
     const t0 = Math.max(0, (sl - PAD) / this.pps);
     const t1 = (sl + W - PAD) / this.pps;
-    ctx.fillStyle = '#6f6c7d';
-    ctx.strokeStyle = '#3a3746';
+    ctx.fillStyle = '#8a8a8a';
+    ctx.strokeStyle = '#3a3a3a';
     ctx.font = '11px "Segoe UI", sans-serif';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -333,9 +391,10 @@ export class Timeline {
   drawVideo(ctx, l, x0, x1, W) {
     const c = l.clip;
     const m = l.media;
+    const y = this.videoTop(Math.min(MAX_TRACKS - 1, c.track || 0));
     ctx.save();
-    this.roundRect(ctx, x0, V_TOP, x1 - x0, V_H, 8);
-    ctx.fillStyle = '#2a2442';
+    this.roundRect(ctx, x0, y, x1 - x0, V_H, 8);
+    ctx.fillStyle = '#2a2a2a';
     ctx.fill();
     ctx.clip();
     if (m && m.thumbs && m.thumbs.length && m.probe) {
@@ -349,20 +408,20 @@ export class Timeline {
         let best = m.thumbs[0];
         for (const th of m.thumbs) if (Math.abs(th.t - srcT) < Math.abs(best.t - srcT)) best = th;
         const img = this.image(best.url);
-        if (img) ctx.drawImage(img, px, V_TOP, tw, V_H);
+        if (img) ctx.drawImage(img, px, y, tw, V_H);
       }
-      const g = ctx.createLinearGradient(0, V_TOP, 0, V_TOP + 26);
+      const g = ctx.createLinearGradient(0, y, 0, y + 26);
       g.addColorStop(0, '#000a');
       g.addColorStop(1, '#0000');
       ctx.fillStyle = g;
-      ctx.fillRect(x0, V_TOP, x1 - x0, 26);
+      ctx.fillRect(x0, y, x1 - x0, 26);
     }
     if (m && m.kf && m.kf.times.length > 1) {
       const speed = c.speed || 1;
       const spacing = ((m.kf.times[1] - m.kf.times[0]) / speed) * this.pps;
       if (spacing >= 5) {
-        ctx.fillStyle = '#f5b942';
-        const yb = V_TOP + V_H;
+        ctx.fillStyle = '#e8e8e8';
+        const yb = y + V_H;
         for (const k of m.kf.times) {
           if (k < c.in - 1e-6 || k > c.out + 1e-6) continue;
           const x = x0 + ((k - c.in) / speed) * this.pps;
@@ -383,13 +442,14 @@ export class Timeline {
     const c = l.clip;
     const m = l.media;
     ctx.save();
-    this.roundRect(ctx, x0, A_TOP, x1 - x0, A_H, 8);
-    ctx.fillStyle = c.muted ? '#24232b' : '#123430';
+    const ay = this.audioTop();
+    this.roundRect(ctx, x0, ay, x1 - x0, A_H, 8);
+    ctx.fillStyle = c.muted ? '#242424' : '#2e2e2e';
     ctx.fill();
     ctx.clip();
-    const mid = A_TOP + A_H / 2 + 6;
+    const mid = ay + A_H / 2 + 6;
     const hmax = A_H / 2 - 8;
-    ctx.fillStyle = c.muted ? '#4a4855' : '#3fd1c0';
+    ctx.fillStyle = c.muted ? '#6a6a6a' : '#d8d8d8';
     if (m && m.wave && !c.muted) {
       const speed = c.speed || 1;
       const vol = c.volume ?? 1;
@@ -443,7 +503,40 @@ export class Timeline {
     this.tip.classList.remove('hidden');
   }
 
+  hideHover() {
+    this.hover.classList.add('hidden');
+  }
+
+  onHover(e) {
+    if (e.buttons || !this.L.length) { this.hideHover(); return; }
+    const total = Math.max(this.L[this.L.length - 1].end, ...store.doc.overlays.map((o) => o.end), 0);
+    const t = clamp(this.tAt(e.clientX), 0, total);
+    this.hover.style.left = `${this.x(t)}px`;
+    this.hoverTop.textContent = fmtTime(t);
+    const clip = this.L.find((l) => t >= l.start - 1e-4 && t < l.end - 1e-4);
+    this.hoverBot.textContent = clip ? fmtTime(t - clip.start) : '';
+    this.hover.classList.remove('hidden');
+  }
+
+  onContextMenu(e) {
+    const clipEl = e.target.closest('.clip');
+    if (!clipEl) { this.menu.classList.add('hidden'); return; }
+    e.preventDefault();
+    const id = clipEl.dataset.id;
+    this.cb.onSelect(id);
+    this.menu.replaceChildren(h('button', {
+      type: 'button',
+      onclick: () => { this.menu.classList.add('hidden'); this.cb.onSetRange(id); },
+    }, 'Set start and end'));
+    this.menu.classList.remove('hidden');
+    const w = this.menu.offsetWidth;
+    const hgt = this.menu.offsetHeight;
+    this.menu.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - w - 8))}px`;
+    this.menu.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - hgt - 8))}px`;
+  }
+
   onPointerDown(e) {
+    this.hideHover();
     if (e.button !== 0) return;
     const ovEl = e.target.closest('.ovl');
     if (ovEl) {
@@ -473,7 +566,7 @@ export class Timeline {
 
   startScrub(e) {
     if (!this.L.length) return;
-    if (!e.target.closest('.ph-head') && e.offsetY > RULER + 4 && !e.target.closest('.tl-playhead')) this.cb.onSelect(null);
+    if (!e.target.closest('.ph-head') && !e.target.closest('.clip') && !e.target.closest('.ovl')) this.cb.onSelect(null);
     const total = this.L[this.L.length - 1].end;
     const go = (ev) => {
       const r = this.snapTime(clamp(this.tAt(ev.clientX), 0, total));
@@ -639,13 +732,16 @@ export class Timeline {
     const from = this.L.findIndex((l) => l.clip.id === id);
     if (from < 0) return;
     const x0 = e.clientX;
+    const y0 = e.clientY;
+    const origTrack = this.L[from].clip.track || 0;
+    let track = origTrack;
     let ghost = null;
     let idx = from;
     const pair = this.clipEls.get(id);
     const rect = pair.v.getBoundingClientRect();
     const grab = x0 - rect.left;
     const move = (ev) => {
-      if (!ghost && Math.abs(ev.clientX - x0) < 5) return;
+      if (!ghost && Math.abs(ev.clientX - x0) < 5 && Math.abs(ev.clientY - y0) < 5) return;
       if (!ghost) {
         ghost = h('div', { class: 'clip-ghost', style: { width: `${Math.min(rect.width, 260)}px`, top: `${rect.top}px` } },
           this.L[from].media ? this.L[from].media.name : '');
@@ -654,6 +750,8 @@ export class Timeline {
         pair.a.classList.add('dragging');
       }
       ghost.style.left = `${ev.clientX - Math.min(grab, 250)}px`;
+      const hit = this.trackAt(ev.clientY);
+      if (hit != null) track = hit;
       idx = this.insertionIndex(ev.clientX);
       if (idx === from || idx === from + 1) this.insertEl.classList.add('hidden');
       else this.showInsert(idx);
@@ -668,9 +766,10 @@ export class Timeline {
       pair.a.classList.remove('dragging');
       this.hideInsert();
       const to = idx > from ? idx - 1 : idx;
-      if (to !== from) {
+      if (to !== from || track !== origTrack) {
         commit((doc) => {
           const [c] = doc.clips.splice(from, 1);
+          c.track = track;
           doc.clips.splice(to, 0, c);
         });
       }
@@ -680,7 +779,7 @@ export class Timeline {
 
   onDragOver(e) {
     const types = [...e.dataTransfer.types];
-    if (!types.includes(MEDIA_MIME) && !types.includes('Files')) return;
+    if (!types.includes(MEDIA_MIME) && !types.includes('text/plain') && !types.includes('Files')) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
     this.area.classList.add('dragover');
@@ -690,11 +789,12 @@ export class Timeline {
   onDrop(e) {
     e.preventDefault();
     const idx = this.insertionIndex(e.clientX);
+    const track = this.trackAt(e.clientY) || 0;
     this.hideInsert();
-    const id = e.dataTransfer.getData(MEDIA_MIME);
-    if (id) { this.cb.onDropMedia(id, idx); return; }
+    const id = e.dataTransfer.getData(MEDIA_MIME) || e.dataTransfer.getData('text/plain');
+    if (id && store.media.has(id)) { this.cb.onDropMedia(id, idx, track); return; }
     const files = [...e.dataTransfer.files];
-    if (files.length) this.cb.onDropFiles(files, idx);
+    if (files.length) this.cb.onDropFiles(files, idx, track);
   }
 }
 

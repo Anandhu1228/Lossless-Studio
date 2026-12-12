@@ -124,7 +124,8 @@ async function buildPlan(project) {
     const muted = !!clip.muted;
     const audioMod = muted || Math.abs(volume - 1) > 1e-6;
     const label = `Clip ${ci + 1} · ${pr.name}`;
-    const visual = normalizeCrop(clip.crop, pr.video.width, pr.video.height);
+    const globalFit = project.crop && (project.crop.mode === 'fit' || project.crop.mode === 'fill') ? project.crop : null;
+    const visual = normalizeCrop(clip.crop || globalFit, pr.video.width, pr.video.height);
     if (visual && visual.error) { errors.push(`${label}: ${visual.error}`); continue; }
     const fitCrop = visual && visual.mode !== 'remove' ? visual : null;
     const base = {
@@ -261,6 +262,7 @@ async function buildPlan(project) {
   // Crop & remove is a header flag on the finished file, so every clip must come out the same size.
   // A per-clip crop of any kind turns the project-wide crop off.
   let outputCrop = null;
+  let cropExact = false;
   if (ref && !errors.length) {
     const videos = clips.filter((c) => c.kind !== 'image');
     // Remove is applied to the finished (project-sized) picture. Fit and fill are applied to the
@@ -285,7 +287,7 @@ async function buildPlan(project) {
         outputCrop = removes[0];
         warnings.push(`Crop & remove: the video is cut to ${outputCrop.width}×${outputCrop.height}. Frames are not re-encoded.`);
       }
-    } else {
+    } else if (!(project.crop && (project.crop.mode === 'fit' || project.crop.mode === 'fill'))) {
       const global = normalizeCrop({ ...(project.crop || {}), mode: 'remove' }, ref.width, ref.height);
       if (global && global.error) errors.push(`Crop all: ${global.error}`);
       else if (global) {
@@ -294,8 +296,11 @@ async function buildPlan(project) {
       }
     }
     if (outputCrop && ref.vcodec !== 'h264' && ref.vcodec !== 'hevc') {
-      errors.push('Crop & remove only works for H.264 or HEVC video.');
-      outputCrop = null;
+      cropExact = true;
+      const msg = `Crop & remove: the video is cut to ${outputCrop.width}×${outputCrop.height}. The kept picture is unchanged.`;
+      const i = warnings.findIndex((w) => /not re-encoded/.test(w));
+      if (i >= 0) warnings[i] = msg;
+      else warnings.push(msg);
     }
   }
 
@@ -305,7 +310,8 @@ async function buildPlan(project) {
     warnings,
     duration: t,
     outputCrop,
-    lossless: merged.every((p) => p.videoMode === 'copy'),
+    cropExact,
+    lossless: merged.every((p) => p.videoMode === 'copy') && !cropExact,
     audioReencoded: merged.some((p) => p.videoMode === 'copy' && p.audioMode === 'encode'),
     refProbe,
     ref,
@@ -414,6 +420,7 @@ function serializePlan(plan) {
       overlays: (p.overlays || []).map((o) => ({ id: o.id, label: o.label })),
     })),
     outputCrop: plan.outputCrop || null,
+    cropExact: !!plan.cropExact,
   };
 }
 
@@ -441,7 +448,7 @@ function gpuCanMatch(rv) {
   const pix = String(rv.pixFmt || '').replace('yuvj', 'yuv');
   if (pix !== 'yuv420p') return false;
   if (/10|4:2:2|4:4:4|422|444/i.test(rv.profile || '')) return false;
-  return rv.codec === 'h264' || rv.codec === 'hevc';
+  return rv.codec === 'h264' || rv.codec === 'hevc' || rv.codec === 'av1';
 }
 
 function videoEncodeArgs(rv, ext, gpu) {
@@ -470,6 +477,10 @@ function videoEncodeArgs(rv, ext, gpu) {
       a.push('-x265-params', `log-level=error:${xbf}`);
     }
     if (rv.tag === 'hvc1' && CONTAINERS[ext].mov) a.push('-tag:v', 'hvc1');
+  } else if (rv.codec === 'av1') {
+    const hw = hwName && encodeArgs('av1', hwName, { profile: 'main', bf });
+    if (hw) a.push(...hw);
+    else a.push('-c:v', 'libaom-av1', '-crf', '18', '-cpu-used', '6', '-row-mt', '1');
   } else {
     throw new Error(`Re-encoding ${rv.codec} is not supported.`);
   }
@@ -826,7 +837,7 @@ async function exportProject(project, outPath, { onProgress = () => {}, job, kee
   const started = Date.now();
   const pieces = plan.parts.filter((p) => p.type === 'piece');
   const weight = (p) => (p.videoMode === 'encode' ? p.duration * 4 : p.duration * 0.15);
-  const finalWeight = plan.duration * 0.1 + 0.5;
+  const finalWeight = (plan.cropExact ? plan.duration * 4 : plan.duration * 0.1) + 0.5;
   const totalWeight = pieces.reduce((s, p) => s + weight(p), 0) + finalWeight;
   let doneWeight = 0;
   const pieceInfo = {};
@@ -850,7 +861,7 @@ async function exportProject(project, outPath, { onProgress = () => {}, job, kee
       }
     }
     const needsGpu = pieces.some((p) => p.videoMode === 'encode');
-    const gpu = needsGpu ? await gpuEncoders() : { h264: null, hevc: null };
+    const gpu = needsGpu ? await gpuEncoders() : { h264: null, hevc: null, av1: null };
     const gpuWho = vendor(gpu[plan.refProbe.video.codec]);
     for (let i = 0; i < pieces.length; i++) {
       const p = pieces[i];
@@ -882,19 +893,30 @@ async function exportProject(project, outPath, { onProgress = () => {}, job, kee
     if (hasAudio) args.push('-f', 'concat', '-safe', '0', '-auto_convert', '0', '-fflags', '+genpts', '-i', aList);
     args.push('-map', '0:v:0');
     if (hasAudio) args.push('-map', '1:a');
-    args.push('-c', 'copy', '-avoid_negative_ts', 'make_zero');
-    if (plan.outputCrop) {
-      const codec = plan.refProbe.video.codec;
-      const bsf = codec === 'hevc' ? 'hevc_metadata' : 'h264_metadata';
+    const joinDetail = plan.cropExact ? 'Cutting the edges' : 'Joining (stream copy)';
+    if (plan.cropExact) {
       const c = plan.outputCrop;
-      const ex = await headerCrop(plan.refProbe.path, plan.refProbe.video.pixFmt);
-      // Header crop: the frames are copied unchanged and the picture simply becomes smaller.
-      args.push('-bsf:v', `${bsf}=crop_left=${c.left + ex.left}:crop_right=${c.right + ex.right}:crop_top=${c.top + ex.top}:crop_bottom=${c.bottom + ex.bottom}`);
+      const rv = plan.refProbe.video;
+      args.push('-vf', `crop=${c.width}:${c.height}:${c.left}:${c.top}`);
+      args.push('-c:v', 'libaom-av1', '-aom-params', 'lossless=1', '-cpu-used', '8', '-row-mt', '1', '-tile-columns', '2', '-tile-rows', '1');
+      args.push('-pix_fmt', rv.pixFmt || 'yuv420p');
+      if (hasAudio) args.push('-c:a', 'copy');
+      args.push('-avoid_negative_ts', 'make_zero');
+    } else {
+      args.push('-c', 'copy', '-avoid_negative_ts', 'make_zero');
+      if (plan.outputCrop) {
+        const codec = plan.refProbe.video.codec;
+        const bsf = codec === 'hevc' ? 'hevc_metadata' : 'h264_metadata';
+        const c = plan.outputCrop;
+        const ex = await headerCrop(plan.refProbe.path, plan.refProbe.video.pixFmt);
+        // Header crop: the frames are copied unchanged and the picture simply becomes smaller.
+        args.push('-bsf:v', `${bsf}=crop_left=${c.left + ex.left}:crop_right=${c.right + ex.right}:crop_top=${c.top + ex.top}:crop_bottom=${c.bottom + ex.bottom}`);
+      }
     }
     if (CONTAINERS[ext].mov) args.push('-movflags', '+faststart');
     args.push('-f', CONTAINERS[ext].muxer, tmpOut);
 
-    onProgress({ stage: 'join', fraction: doneWeight / totalWeight, detail: 'Joining (stream copy)…' });
+    onProgress({ stage: 'join', fraction: doneWeight / totalWeight, detail: `${joinDetail}…` });
     await run(ffmpegPath, args, {
       job,
       onStderrLine: (l) => {
@@ -904,7 +926,7 @@ async function exportProject(project, outPath, { onProgress = () => {}, job, kee
           onProgress({
             stage: 'join',
             fraction: (doneWeight + f * finalWeight) / totalWeight,
-            detail: f > 0.995 && CONTAINERS[ext].mov ? 'Finalizing (moving index to the front)…' : 'Joining (stream copy)…',
+            detail: f > 0.995 && CONTAINERS[ext].mov ? 'Finalizing (moving index to the front)…' : `${joinDetail}…`,
           });
         } else {
           ffLog.push(l);
@@ -972,7 +994,7 @@ async function verifyOutput(outPath, plan, pieceInfo) {
   const audioStr = (arr) => (arr.length ? arr.map((a) => `${C.codecLabel(a.codec)} ${a.sampleRate} Hz ${a.channels} ch`).join(' + ') : 'none');
 
   const checks = [
-    { label: 'Video codec', source: `${C.codecLabel(rv.codec)} ${rv.profile}`, output: `${C.codecLabel(ov.codec)} ${ov.profile}`, ok: ov.codec === rv.codec && ov.profile === rv.profile },
+    { label: 'Video codec', source: `${C.codecLabel(rv.codec)} ${rv.profile}`, output: `${C.codecLabel(ov.codec)} ${ov.profile}`, ok: plan.cropExact ? ov.codec === rv.codec : ov.codec === rv.codec && ov.profile === rv.profile },
     {
       label: 'Resolution',
       source: crop ? `${rv.width}×${rv.height} cropped to ${expW}×${expH}` : `${rv.width}×${rv.height}`,
@@ -983,13 +1005,13 @@ async function verifyOutput(outPath, plan, pieceInfo) {
     { label: 'Pixel format', source: rv.pixFmt, output: ov.pixFmt, ok: ov.pixFmt === rv.pixFmt },
     {
       label: 'Video bitrate',
-      source: `${kbps(srcRate)} (kept parts: ${kbps(expVideoRate)})`,
+      source: plan.cropExact ? 'kept picture unchanged' : `${kbps(srcRate)} (kept parts: ${kbps(expVideoRate)})`,
       output: kbps(ov.bitRate),
-      ok: ov.bitRate ? rel(ov.bitRate, expVideoRate) < 0.03 : false,
+      ok: plan.cropExact ? !!ov.bitRate : (ov.bitRate ? rel(ov.bitRate, expVideoRate) < 0.03 : false),
     },
     { label: 'Duration', source: `${secs(plan.duration)} (timeline)`, output: secs(o.duration), ok: Math.abs(o.duration - plan.duration) <= tolDur },
     { label: 'Audio', source: audioStr(ra), output: audioStr(o.audio), ok: audioStr(ra) === audioStr(o.audio) },
-    { label: 'File size', source: `≈ ${mb(expSize)} (sum of kept parts)`, output: mb(o.size), ok: rel(o.size, expSize) < 0.03 },
+    { label: 'File size', source: plan.cropExact ? 'kept picture unchanged' : `≈ ${mb(expSize)} (sum of kept parts)`, output: mb(o.size), ok: plan.cropExact ? o.size > 0 : rel(o.size, expSize) < 0.03 },
   ];
 
   const sources = [];
@@ -1013,6 +1035,7 @@ async function verifyOutput(outPath, plan, pieceInfo) {
   const seg = (p) => ({ label: p.label, start: p.start, end: p.start + p.duration, reason: p.reason, kind: p.kind });
   return {
     lossless: plan.lossless,
+    cropExact: !!plan.cropExact,
     reencoded: plan.parts.filter((p) => p.videoMode === 'encode').map(seg),
     audioReencoded: plan.parts.filter((p) => p.videoMode === 'copy' && p.audioMode === 'encode').map(seg),
     checks,

@@ -53,7 +53,7 @@ function buildImageItem(m, { onAdd, onRemove }) {
     class: `media-item${m.status === 'error' ? ' error' : ''}`,
     draggable: m.status === 'ready' ? 'true' : 'false',
     title: m.path,
-    ondragstart: (e) => { e.dataTransfer.setData(MEDIA_MIME, m.id); e.dataTransfer.effectAllowed = 'copy'; },
+    ondragstart: (e) => { e.dataTransfer.setData(MEDIA_MIME, m.id); e.dataTransfer.setData('text/plain', m.id); e.dataTransfer.effectAllowed = 'copy'; },
     ondblclick: () => onAdd(m.id),
   }, thumb, meta, h('button', { class: 'remove', title: 'Remove from library', onclick: (e) => { e.stopPropagation(); onRemove(m.id); } }, '×'));
 }
@@ -89,6 +89,7 @@ function buildItem(m, reasons, ref, { onAdd, onRemove }) {
     title: m.path,
     ondragstart: (e) => {
       e.dataTransfer.setData(MEDIA_MIME, m.id);
+      e.dataTransfer.setData('text/plain', m.id);
       e.dataTransfer.effectAllowed = 'copy';
     },
     ondblclick: () => onAdd(m.id),

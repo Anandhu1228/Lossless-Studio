@@ -4,19 +4,21 @@
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
         content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
-  <title>Lossless Studio</title>
+  <title>Noctur Cut</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header id="topbar">
     <div class="brand">
       <span class="logo" aria-hidden="true"></span>
-      <span>Lossless Studio</span>
+      <span>Noctur Cut</span>
     </div>
     <input id="projectName" class="project-name" spellcheck="false" value="Untitled project" aria-label="Project name">
     <div id="losslessStatus" class="status-pill ok" title="">Lossless</div>
     <div class="spacer"></div>
     <span id="saveState" class="save-state"></span>
+    <button id="btnToggleLib" class="layout-toggle on" type="button" title="Hide media panel"></button>
+    <button id="btnToggleInsp" class="layout-toggle on" type="button" title="Hide details panel"></button>
     <button id="btnNew" class="btn ghost" title="New project">New</button>
     <button id="btnOpen" class="btn ghost" title="Open project (Ctrl+O)">Open</button>
     <button id="btnSave" class="btn ghost" title="Save project (Ctrl+S)">Save</button>
@@ -70,10 +72,14 @@
         <div class="tc"><span id="tcNow">00:00.00</span><span class="sep">/</span><span id="tcDur">00:00.00</span></div>
         <div class="transport">
           <button id="btnHome" class="icon-btn" title="Go to start (Home)"></button>
-          <button id="btnPrevFrame" class="icon-btn" title="Previous frame (←)"></button>
+          <button id="btnPrevFrame" class="icon-btn" title="Back 5 seconds"></button>
           <button id="btnPlay" class="icon-btn play" title="Play / pause (Space)"></button>
-          <button id="btnNextFrame" class="icon-btn" title="Next frame (→)"></button>
+          <button id="btnNextFrame" class="icon-btn" title="Forward 5 seconds"></button>
           <button id="btnEnd" class="icon-btn" title="Go to end (End)"></button>
+          <label class="skip-set" title="How far the back and forward buttons jump. 1 to 20 seconds.">
+            <input id="skipSec" type="number" min="1" max="20" step="1" value="5" aria-label="Skip seconds">
+            <span>s</span>
+          </label>
         </div>
         <div class="sim-note" title="The preview plays your original files directly with two alternating video players. The exported file is produced by ffmpeg stream copy and is the exact result.">
           Preview is a close simulation — the exported file is the exact result.
@@ -105,10 +111,10 @@
         <div id="speedPop" class="popover hidden"></div>
       </div>
       <span class="divider"></span>
-      <button id="btnSnap" class="tool toggle on" title="Snapping"></button>
+      <button id="btnSnap" class="tool toggle on" title="Snapping. When on, trims and moves stick to the playhead, clip edges, and keyframes."></button>
       <label class="smartcut" title="Off: trims and splits snap to keyframes (100% stream copy). On: cut on any frame; only the partial GOP at each cut is re-encoded.">
         <input id="chkSmartCut" type="checkbox">
-        <span>Frame-accurate (smart cut)</span>
+        <span title="Off: cuts land on keyframes and stay a pure copy. On: you can cut any frame. Only the short stretch back to the previous keyframe is re-encoded.">Cut any frame</span>
         <span id="smartCutWarn" class="badge warn hidden">re-encodes cut GOPs</span>
       </label>
       <div class="spacer"></div>
@@ -133,6 +139,11 @@
             <div id="tlInsert" class="tl-insert hidden"></div>
             <div id="tlSnap" class="tl-snapline hidden"></div>
             <div id="tlPlayhead" class="tl-playhead"><div class="ph-head"></div></div>
+            <div id="tlHover" class="tl-hover hidden">
+              <span id="tlHoverTop" class="tl-hover-top"></span>
+              <span class="tl-hover-line"></span>
+              <span id="tlHoverBot" class="tl-hover-bot"></span>
+            </div>
             <div id="tlTip" class="tl-tip hidden"></div>
           </div>
         </div>

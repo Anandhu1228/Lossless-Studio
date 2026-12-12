@@ -1,6 +1,6 @@
 {
   "name": "lossless-studio",
-  "productName": "Lossless Studio",
+  "productName": "Noctur Cut",
   "version": "1.0.0",
   "description": "Local, lossless (stream-copy) desktop video editor with a Clipchamp-style UI.",
   "main": "main.js",
@@ -26,7 +26,7 @@
   },
   "build": {
     "appId": "local.lossless.studio",
-    "productName": "Lossless Studio",
+    "productName": "Noctur Cut",
     "directories": {
       "output": "dist"
     },
