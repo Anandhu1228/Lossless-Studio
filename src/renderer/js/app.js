@@ -464,6 +464,16 @@ function setClipCrop(id, crop) {
   commit((doc) => applyClipCrop(doc, id, crop));
 }
 
+function setClipFitColor(id, color) {
+  const col = /^#[0-9a-fA-F]{6}$/.test(color || '') ? color.toLowerCase() : '#000000';
+  commit((doc) => {
+    const c = doc.clips.find((x) => x.id === id);
+    if (!c) return;
+    c.fitColor = col;
+    if (c.crop && c.crop.mode === 'fit' && !((c.crop.top || 0) + (c.crop.bottom || 0) + (c.crop.left || 0) + (c.crop.right || 0))) c.crop = null;
+  });
+}
+
 function setGlobalCrop(crop) {
   commit((doc) => {
     const cur = doc.settings.crop || { top: 0, bottom: 0, left: 0, right: 0, color: '#000000' };
@@ -547,6 +557,7 @@ function cropEditTarget() {
   const at = sel ? layout().find((x) => x.clip.id === sel) : null;
   // A clicked clip keeps its own full frame and box, and only while the playhead is on it.
   if (at && !isImageClip(at.clip) && player.time >= at.start - 1e-4 && player.time < at.end - 1e-4) {
+    if (at.clip.fitColor && !(at.clip.crop && at.clip.crop.mode)) return null;
     if (at.clip.crop && at.clip.crop.mode) {
       const src = at.media && at.media.probe && at.media.probe.video;
       const projectPx = at.clip.crop.mode === 'remove';
@@ -678,7 +689,10 @@ function syncCropPreview() {
   layoutCropBox(editing);
   const at = ref ? (layout().find((x) => player.time < x.end - 1e-4) || null) : null;
   const own = at && !isImageClip(at.clip) ? clipCropInfo(at.clip, at.media) : null;
-  const crop = ref ? (own || globalCropInfo()) : null;
+  let crop = ref ? (own || globalCropInfo()) : null;
+  if (crop && !own && at && at.clip.fitColor && crop.mode === 'fit' && /^#[0-9a-fA-F]{6}$/.test(at.clip.fitColor)) {
+    crop = { ...crop, color: at.clip.fitColor.toLowerCase() };
+  }
   // Called on every preview frame. Rewriting styles when nothing changed makes the hidden
   // video drop its decoded frame, so joins stall for about a second.
   const sig = editing ? `edit:${editing.W}x${editing.H}`
@@ -944,6 +958,7 @@ function onChange(kind) {
         onImageFit: (id, fit) => updateImageClip(id, { fit }),
         onImageDuration: (id, d) => updateImageClip(id, { out: (store.doc.clips.find((c) => c.id === id)?.in || 0) + d }),
         onClipCrop: setClipCrop,
+        onClipFitColor: setClipFitColor,
         onGlobalCrop: setGlobalCrop,
         onShowCropAll: () => { store.ui.selected = null; emit('ui'); },
         onExtractAudio: extractAudio,

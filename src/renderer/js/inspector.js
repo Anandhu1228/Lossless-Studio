@@ -326,6 +326,26 @@ function clipCropCard(l, actions) {
     body.push(h('div', { class: 'row' }, h('span', { class: 'badge warn' }, 'RE-ENCODE'), h('span', { class: 'cost' }, 'this clip only')));
     body.push(h('div', { class: 'pop-note' }, 'The box is scaled up to fill the frame. Only this clip is re-encoded. Crop all stays off.'));
   }
+  const gFit = globalCropInfo();
+  const cropAllFit = gFit && gFit.mode === 'fit';
+  if (!info && (cropAllFit || mode === 'fit')) {
+    const fromAll = !!cropAllFit;
+    const picked = fromAll ? (c.fitColor || gFit.color) : ((c.crop && c.crop.color) || '#000000');
+    const color = /^#[0-9a-fA-F]{6}$/.test(picked || '') ? picked.toLowerCase() : '#000000';
+    const pick = (col) => (fromAll
+      ? actions.onClipFitColor(c.id, col)
+      : actions.onClipCrop(c.id, { ...(c.crop || {}), color: col }));
+    body.push(h('div', { class: 'row' }, h('label', {}, 'Border colour'), h('div', { class: 'swatches' },
+      ...SWATCHES.map((col) => h('button', {
+        class: `swatch${col === color ? ' on' : ''}`, style: { background: col }, title: col,
+        onclick: () => pick(col),
+      })),
+      h('input', {
+        type: 'color', class: 'swatch-pick', value: color, title: 'Custom colour',
+        onchange: (e) => pick(e.target.value),
+      }))));
+    if (fromAll) body.push(h('div', { class: 'pop-note' }, 'This clip keeps the Crop all fit. Only its border colour changes.'));
+  }
   const codec = l.media && l.media.probe && l.media.probe.audio[0] && l.media.probe.audio[0].codec;
   body.push(h('button', {
     class: 'btn small',

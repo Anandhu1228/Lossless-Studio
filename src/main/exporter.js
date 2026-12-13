@@ -142,6 +142,7 @@ async function buildPlan(project) {
     const label = `Clip ${ci + 1} · ${pr.name}`;
     const globalFit = project.crop && (project.crop.mode === 'fit' || project.crop.mode === 'fill') ? project.crop : null;
     const visual = normalizeCrop(clip.crop || globalFit, pr.video.width, pr.video.height);
+    if (visual && !visual.error && visual.mode === 'fit' && !clip.crop && clip.fitColor && /^#[0-9a-fA-F]{6}$/.test(clip.fitColor)) visual.color = clip.fitColor.toLowerCase();
     if (visual && visual.error) { errors.push(`${label}: ${visual.error}`); continue; }
     const fitCrop = visual && visual.mode !== 'remove' ? visual : null;
     const base = {

@@ -392,7 +392,7 @@ export function exportProjectData() {
       : {
         id: c.id, path: store.media.get(c.mediaId)?.path, in: c.in, out: c.out,
         muted: !!c.muted, volume: c.volume ?? 1, speed: c.speed || 1, reencode: c.reencode || null,
-        crop: c.crop || null, gapBefore: c.gapBefore || 0,
+        crop: c.crop || null, fitColor: c.fitColor || null, gapBefore: c.gapBefore || 0,
       })),
     overlays: store.doc.overlays.map((o) => overlayExportData(o, H)),
   };
