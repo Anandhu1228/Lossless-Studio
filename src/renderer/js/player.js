@@ -308,10 +308,10 @@ export class VirtualPlayer {
   async seek(t) {
     t = clamp(t, 0, this.duration);
     this.time = t;
+    const resume = this.playing || !!this.resumeAfterSeek;
+    if (this.segs.length) this.resumeAfterSeek = resume;
     this.emit('time', t);
     if (!this.segs.length) return;
-    const resume = this.playing || !!this.resumeAfterSeek;
-    this.resumeAfterSeek = resume;
     if (this.playing) this.stopPlayback();
     const token = ++this.seekToken;
     const finish = async () => {

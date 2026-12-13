@@ -77,19 +77,31 @@ svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-widt
 .btn svg.i { width: 16px; height: 16px; }
 
 /* ---------- workspace ---------- */
-#workspace { display: grid; grid-template-columns: 300px minmax(0, 1fr) 280px; min-height: 0; }
+#workspace { display: grid; grid-template-columns: var(--lib-w, 300px) minmax(0, 1fr) 280px; min-height: 0; }
 #workspace.lib-collapsed { grid-template-columns: minmax(0, 0) minmax(0, 1fr) 280px; }
-#workspace.insp-collapsed { grid-template-columns: 300px minmax(0, 1fr) minmax(0, 0); }
+#workspace.insp-collapsed { grid-template-columns: var(--lib-w, 300px) minmax(0, 1fr) minmax(0, 0); }
 #workspace.lib-collapsed.insp-collapsed { grid-template-columns: minmax(0, 0) minmax(0, 1fr) minmax(0, 0); }
 #workspace.lib-collapsed #library, #workspace.insp-collapsed #inspector { overflow: hidden; border: 0; padding: 0; visibility: hidden; }
 .panel { background: var(--panel); min-height: 0; display: flex; flex-direction: column; }
 #library { border-right: 1px solid var(--line); position: relative; }
+.lib-resize {
+  display: none; position: absolute; top: 0; right: -3px; bottom: 0; width: 7px; z-index: 6;
+  cursor: ew-resize; touch-action: none;
+}
+#workspace.insp-collapsed:not(.lib-collapsed) .lib-resize { display: block; }
+.lib-resize::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: transparent; }
+.lib-resize:hover::after, .lib-resize.drag::after { background: #fff; }
 #inspector { border-left: 1px solid var(--line); padding: 14px; gap: 14px; overflow-y: auto; overflow-anchor: none; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 14px 10px; }
 .panel-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
 .lib-actions { display: flex; align-items: center; gap: 6px; }
 .lib-all { display: inline-flex; align-items: center; cursor: pointer; }
 .lib-all input { width: 15px; height: 15px; margin: 0; accent-color: #fff; cursor: pointer; }
+.lib-details {
+  display: flex; align-items: center; gap: 6px; flex: none;
+  padding: 8px 14px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); cursor: pointer;
+}
+.lib-details input { width: 15px; height: 15px; margin: 0; accent-color: #fff; cursor: pointer; }
 
 .media-list { flex: 1; overflow-y: auto; padding: 0 10px 14px; display: flex; flex-direction: column; gap: 8px; }
 .media-item {
@@ -125,6 +137,18 @@ svg.i { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-widt
   position: absolute; right: 6px; top: 6px; border: 0; background: transparent; color: var(--dim); cursor: pointer;
   width: 20px; height: 20px; border-radius: 5px; display: none; padding: 0; line-height: 1;
 }
+.media-list.thumbs-only { display: grid; grid-template-columns: 1fr 1fr; }
+.media-list.thumbs-only .media-item { grid-template-columns: 1fr; padding: 4px; }
+.media-list.thumbs-only .meta { display: none; }
+.media-list.thumbs-only .thumb { width: 100%; height: 78px; }
+.thumb .fname { display: none; }
+.media-list.thumbs-only .thumb .fname {
+  display: block; position: absolute; left: 0; right: 0; bottom: 0; z-index: 1;
+  padding: 10px 6px 3px; background: linear-gradient(transparent, #000d 45%);
+  color: #fff; font-size: 11px; font-weight: 600; line-height: 1.3;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none;
+}
+.media-list.thumbs-only .thumb .dur { bottom: 22px; z-index: 2; }
 .media-item:hover .remove { display: block; }
 .media-item .remove:hover { background: #ffffff14; color: var(--text); }
 .library-empty {
@@ -407,6 +431,11 @@ input[type=range] { accent-color: var(--accent); width: 100%; }
 .tl-playhead .ph-head {
   position: absolute; top: 0; left: -6px; width: 14px; height: 16px; background: #fff; pointer-events: auto; cursor: ew-resize;
   clip-path: polygon(0 0, 100% 0, 100% 60%, 50% 100%, 0 60%);
+}
+.tl-play-clip {
+  position: absolute; bottom: -10px; left: 1px; transform: translateX(-50%); pointer-events: none;
+  font-size: 11px; line-height: 1; color: rgba(255, 255, 255, .92); font-variant-numeric: tabular-nums; white-space: nowrap;
+  text-shadow: 0 0 2px #000, 0 1px 2px #000;
 }
 .tl-tip {
   position: absolute; top: 2px; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--line);

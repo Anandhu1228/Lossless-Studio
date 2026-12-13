@@ -529,31 +529,41 @@ async function extractAudio(clipId) {
   }
 }
 
-function cropEditTarget() {
-  if (!player || player.playing || selectedOverlay()) return null;
-  const ref = store.doc.reference;
-  if (!ref) return null;
-  // The full frame and white box show only for the clip that was clicked, and only while the
-  // playhead is still on it. Pause and the arrow keys keep the fitted preview.
-  const sel = store.ui.selected;
-  const at = sel ? layout().find((x) => x.clip.id === sel) : null;
-  if (!at || isImageClip(at.clip) || player.time < at.start - 1e-4 || player.time >= at.end - 1e-4) return null;
-  const { width: W, height: H } = frameSize();
-  if (at.clip.crop && at.clip.crop.mode) {
-    const src = at.media && at.media.probe && at.media.probe.video;
-    const projectPx = at.clip.crop.mode === 'remove';
-    return {
-      kind: 'clip', id: at.clip.id, crop: at.clip.crop,
-      W: projectPx || !src ? W : src.width,
-      H: projectPx || !src ? H : src.height,
-    };
-  }
+function globalCropTarget(W, H) {
   const g = store.doc.settings.crop;
   const gMode = g && (g.mode === 'fit' || g.mode === 'fill' || g.mode === 'remove' || (!g.mode && (g.top || g.bottom || g.left || g.right)));
-  if (gMode) {
-    return { kind: 'global', crop: { mode: g.mode || 'remove', color: '#000000', ...g }, W, H };
+  if (!gMode) return null;
+  return { kind: 'global', crop: { mode: g.mode || 'remove', color: '#000000', ...g }, W, H };
+}
+
+function cropEditTarget() {
+  // Skip buttons and arrow keys only move the playhead. A seek that will keep playing
+  // must stay on the fitted preview for the whole slide.
+  if (!player || player.playing || player.resumeAfterSeek || selectedOverlay()) return null;
+  const ref = store.doc.reference;
+  if (!ref) return null;
+  const { width: W, height: H } = frameSize();
+  const sel = store.ui.selected;
+  const at = sel ? layout().find((x) => x.clip.id === sel) : null;
+  // A clicked clip keeps its own full frame and box, and only while the playhead is on it.
+  if (at && !isImageClip(at.clip) && player.time >= at.start - 1e-4 && player.time < at.end - 1e-4) {
+    if (at.clip.crop && at.clip.crop.mode) {
+      const src = at.media && at.media.probe && at.media.probe.video;
+      const projectPx = at.clip.crop.mode === 'remove';
+      return {
+        kind: 'clip', id: at.clip.id, crop: at.clip.crop,
+        W: projectPx || !src ? W : src.width,
+        H: projectPx || !src ? H : src.height,
+      };
+    }
+    return globalCropTarget(W, H);
   }
-  return null;
+  // Crop all is edited with no clip selected. Show the full frame and box then, so the
+  // dials can be read against the picture. Playback and a selected clip stay as they were.
+  if (sel) return null;
+  const here = layout().find((x) => player.time >= x.start - 1e-4 && player.time < x.end - 1e-4);
+  if (!here || isImageClip(here.clip)) return null;
+  return globalCropTarget(W, H);
 }
 
 function pictureRect(W, H) {
@@ -985,6 +995,7 @@ function zoomToSlider(pps) {
 function wire() {
   $('#btnImport').onclick = importDialog;
   $('#chkSelectAll').onchange = (e) => setAllPicked(e.target.checked);
+  $('#chkMediaDetails').onchange = (e) => $('#mediaList').classList.toggle('thumbs-only', !e.target.checked);
   $('#btnRemoveSel').onclick = () => removeMediaIds(pickedMedia());
   $('#btnExport').onclick = () => { player.pause(); openExportDialog(); };
   $('#btnNew').onclick = newProject;
@@ -1011,13 +1022,52 @@ function wire() {
   $('#btnDelete').onclick = deleteSelected;
   $('#btnMute').onclick = () => toggleMute();
   $('#btnSnap').onclick = () => { store.doc.settings.snap = !store.doc.settings.snap; emit('ui'); autosave(); };
+  const LIB_BASE = 300;
+  const LIB_MIN = 220;
+  const LIB_MAX = 460;
+  let libSlide = LIB_BASE;
+  const syncLibWidth = () => {
+    const ws = $('#workspace');
+    const w = ws.classList.contains('insp-collapsed') ? libSlide : LIB_BASE;
+    ws.style.setProperty('--lib-w', `${w}px`);
+  };
   const toggleSide = (btn, cls, openTitle, closedTitle) => {
     const ws = $('#workspace');
     ws.classList.toggle(cls);
     const open = !ws.classList.contains(cls);
     btn.classList.toggle('on', open);
     btn.title = open ? openTitle : closedTitle;
+    syncLibWidth();
   };
+  const grip = $('#libResize');
+  if (grip) {
+    grip.addEventListener('pointerdown', (e) => {
+      const ws = $('#workspace');
+      if (!ws.classList.contains('insp-collapsed') || ws.classList.contains('lib-collapsed')) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startW = libSlide;
+      const max = Math.min(LIB_MAX, Math.round(ws.clientWidth * 0.42));
+      grip.classList.add('drag');
+      try { grip.setPointerCapture(e.pointerId); } catch { /* already captured */ }
+      const move = (ev) => {
+        if (ev.pointerId !== e.pointerId) return;
+        libSlide = clamp(startW + (ev.clientX - startX), LIB_MIN, Math.max(LIB_MIN, max));
+        ws.style.setProperty('--lib-w', `${libSlide}px`);
+      };
+      const up = (ev) => {
+        if (ev && ev.pointerId !== e.pointerId) return;
+        grip.classList.remove('drag');
+        grip.removeEventListener('pointermove', move);
+        grip.removeEventListener('pointerup', up);
+        grip.removeEventListener('pointercancel', up);
+        try { grip.releasePointerCapture(e.pointerId); } catch { /* already released */ }
+      };
+      grip.addEventListener('pointermove', move);
+      grip.addEventListener('pointerup', up);
+      grip.addEventListener('pointercancel', up);
+    });
+  }
   $('#btnToggleLib').onclick = () => toggleSide($('#btnToggleLib'), 'lib-collapsed', 'Hide media panel', 'Show media panel');
   $('#btnToggleInsp').onclick = () => toggleSide($('#btnToggleInsp'), 'insp-collapsed', 'Hide details panel', 'Show details panel');
   $('#chkSmartCut').onchange = async (e) => {

@@ -29,6 +29,7 @@ export class Timeline {
     this.insertEl = $('#tlInsert');
     this.snapEl = $('#tlSnap');
     this.playhead = $('#tlPlayhead');
+    this.playClip = $('#tlPlayClip');
     this.hover = $('#tlHover');
     this.hoverTop = $('#tlHoverTop');
     this.hoverBot = $('#tlHoverBot');
@@ -277,6 +278,8 @@ export class Timeline {
   setTime(t) {
     this.time = t;
     this.playhead.style.transform = `translateX(${this.x(t)}px)`;
+    const clip = this.L.find((l) => t >= l.start - 1e-4 && t < l.end - 1e-4);
+    if (this.playClip) this.playClip.textContent = clip ? fmtTime(t - clip.start) : '';
   }
 
   followPlayhead() {

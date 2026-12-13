@@ -79,9 +79,10 @@ function pickBox(id) {
 
 function buildImageItem(m, { onAdd, onRemove }) {
   const v = m.probe && m.probe.video;
-  const thumb = h('div', { class: 'thumb image', style: m.url ? { backgroundImage: `url("${m.url}")` } : {} },
+  const thumb = h('div', { class: 'thumb image', title: m.name, style: m.url ? { backgroundImage: `url("${m.url}")` } : {} },
     pickBox(m.id),
     h('span', { class: 'dur' }, 'IMAGE'),
+    h('span', { class: 'fname' }, m.name),
     h('button', { class: 'add', title: 'Add to the end of the timeline', html: icon('plus'), onclick: (e) => { e.stopPropagation(); onAdd(m.id); } }));
   const meta = h('div', { class: 'meta' }, h('div', { class: 'name', title: m.path }, m.name));
   if (m.status === 'probing') meta.append(h('div', { class: 'status' }, 'Reading file…'));
@@ -106,9 +107,10 @@ function buildImageItem(m, { onAdd, onRemove }) {
 function buildItem(m, reasons, ref, { onAdd, onRemove }) {
   if (m.kind === 'image') return buildImageItem(m, { onAdd, onRemove });
   const p = m.probe;
-  const thumb = h('div', { class: 'thumb', style: m.thumbs.length ? { backgroundImage: `url("${m.thumbs[Math.min(2, m.thumbs.length - 1)].url}")` } : {} },
+  const thumb = h('div', { class: 'thumb', title: m.name, style: m.thumbs.length ? { backgroundImage: `url("${m.thumbs[Math.min(2, m.thumbs.length - 1)].url}")` } : {} },
     pickBox(m.id),
     p ? h('span', { class: 'dur' }, fmtTime(p.duration, { ms: false })) : null,
+    h('span', { class: 'fname' }, m.name),
     h('button', { class: 'add', title: 'Add to the end of the timeline', html: icon('plus'), onclick: (e) => { e.stopPropagation(); onAdd(m.id); } }));
   const meta = h('div', { class: 'meta' }, h('div', { class: 'name', title: m.path }, m.name));
   if (m.status === 'probing') meta.append(h('div', { class: 'status' }, 'Reading file…'));
